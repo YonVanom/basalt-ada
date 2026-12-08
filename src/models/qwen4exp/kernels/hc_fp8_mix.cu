@@ -48,6 +48,11 @@ using G = Hc2048;
 static_assert(G::kStreams == hi::kStreams && G::kTotal == hi::kTotal);
 
 constexpr int kMaxColumns = 512;   // NInfer's fused medium route (kMedium)
+#if BASALT_ADA
+// Ada: CTAs added to the combine's launch that pull the down product's rows into L2 while the combine runs (on the
+// 4090, 8 to 64 of them measure the same within noise; the window's own CTAs are 4 a token)
+constexpr int kPrefetchCtas = 8;
+#endif
 
 // ---- Basalt's inputs ------------------------------------------------------------------------------------------------
 
@@ -65,9 +70,22 @@ struct Inputs {
     const float* w_norm;    // [4H], (1 + w)
     float epsilon;
     int columns;
+#if BASALT_ADA
+    const std::uint8_t* prefetch;   // the down product's E4M3 rows, pulled into L2 by the combine's extra CTAs (or null)
+#endif
 };
 
 __device__ __forceinline__ float gate_of(const Inputs& o, int row) { return 2.F * sigmoid(o.inj_prev[row] * .25F); }
+
+#if BASALT_ADA
+// Ada (sm_89) has no programmatic launch, so a kernel cannot stage the next one's weights before the previous one ends
+// (what the Blackwell chain does under PDL). Instead a kernel pulls the next kernel's weight rows into L2 while it runs:
+// `bytes` from `p`, one 128-byte line per request, spread over every thread of the grid (a hint: no result, no wait).
+__device__ __forceinline__ void prefetch_l2_spread(const std::uint8_t* p, std::size_t bytes, int thread, int threads) {
+    for (std::size_t line = thread; line < bytes / 128; line += threads)
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(p + line * 128));
+}
+#endif
 
 // Eight consecutive block-output values of token t at feature d.
 template <Mode M>
@@ -295,6 +313,16 @@ __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf*
     constexpr int H = S::kWidth, Parts = S::kSegmentPartitions, LocalParts = Parts / 4;
     static_assert(Parts >= 4 && Parts <= 32);
     constexpr int WarpsPerPart = 8 / LocalParts;
+#if BASALT_ADA
+    // the CTAs past the window's (kPrefetchCtas, added by Ada's launch) only pull the down product's rows into L2
+    if ((int) blockIdx.x >= o.columns * 4) {
+        if (o.prefetch != nullptr)
+            prefetch_l2_spread(o.prefetch, (std::size_t) S::kRank * S::kTotal,
+                               ((int) blockIdx.x - o.columns * 4) * 256 + (int) threadIdx.x,
+                               ((int) gridDim.x - o.columns * 4) * 256);
+        return;
+    }
+#endif
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32, t = blockIdx.x / 4, s = blockIdx.x % 4;
     const int start = (t * 4 + s) * H + tid * 8;
     float sum = 0;
@@ -459,7 +487,7 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns>::kThreads, 1) void d
 // fills them); the partials are down_small's.
 template <class Sg, int Columns>
 __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns>::kConsumerWarps * 32, 1) void down_small_ada(
-    const std::uint8_t* codes, const std::uint8_t* weights, int columns, float* partials) {
+    const std::uint8_t* codes, const std::uint8_t* weights, int columns, float* partials, const std::uint8_t* prefetch) {
     using S = SmallDownSchedule<Sg, Columns>;
     constexpr int Rows = S::kBlockRows, K = S::kBlockK, Threads = S::kConsumerWarps * 32;
     constexpr int Steps = Sg::kSegmentK / K, Chunks = K / 16;
@@ -484,6 +512,10 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns>::kConsumerWarps * 32
                                       valid ? 16 : 0);
     }
     cp_commit();
+    // the up product's rows into L2 while this grid runs (its first column tile's CTAs)
+    if (prefetch != nullptr && blockIdx.y == 0)
+        prefetch_l2_spread(prefetch, (std::size_t) Sg::kTotal * Sg::kRank, blockIdx.x * Threads + threadIdx.x,
+                           gridDim.x * Threads);
     cp_wait<0>();
     __syncthreads();
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -1002,7 +1034,7 @@ void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream, bool
         constexpr int kBytes = (Sg::kSegmentK / D::kBlockK) * (T + D::kBlockRows) * D::kBlockK;
         const int bytes = prepare_shared<kBytes, kernel, true>();
         const dim3 grid(G::kRank / D::kBlockRows * Sg::kSegmentPartitions, div_up(m, T));
-        kernel<<<grid, D::kConsumerWarps * 32, bytes, stream>>>(s.codes, r.down.codes, m, s.partials);
+        kernel<<<grid, D::kConsumerWarps * 32, bytes, stream>>>(s.codes, r.down.codes, m, s.partials, r.up.codes);
         FP8_TMA_CUDA_CHECK(cudaGetLastError());
     }
 #else
@@ -1032,8 +1064,14 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bo
         const auto submit = [&]<bool Inject>() {
             with_segments(m, [&]<class Sg, int T>() {
                 // the caller's PdlScope says whether the read follows a kernel (and takes its plain launch here)
+#if BASALT_ADA
+                // the extra CTAs that pull the weight rows into L2 (combine_stream_encode)
+                launch_pdl(combine_stream_encode<Sg, M, Inject>, dim3(m * G::kStreams + kPrefetchCtas), dim3(256), 0, stream,
+                           r.in, r.inject, s.codes, s.controls, s.normalized);
+#else
                 launch_pdl(combine_stream_encode<Sg, M, Inject>, dim3(m * G::kStreams), dim3(256), 0, stream, r.in,
                            r.inject, s.codes, s.controls, s.normalized);
+#endif
                 FP8_TMA_CUDA_CHECK(cudaGetLastError());
                 launch_encoded_segments<Sg, T, Inject>(r, s, stream, dependent_down);
             });
@@ -1073,6 +1111,9 @@ bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
         std::abort();
     }
     r.in = Inputs{a.R, a.R_out, a.bo_prev, a.c_parts, a.c_w, a.c_shared, a.c_k, a.inj_prev, a.w_norm, a.eps, a.T};
+#if BASALT_ADA
+    r.in.prefetch = r.down.codes;   // the encoded route's combine pulls the down rows into L2
+#endif
     r.inject = reinterpret_cast<const Bf*>(a.w_inject);
     r.inject_out = a.w_inject != nullptr ? a.inject_out : nullptr;
     r.mixed = a.mixed;
