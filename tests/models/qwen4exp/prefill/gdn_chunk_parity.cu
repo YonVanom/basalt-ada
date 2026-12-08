@@ -554,10 +554,17 @@ void bench(int64_t T) {
         }
     const float r0 = median(tm[0]), r1 = median(tm[1]);
     // the chunked form's tensor-core work per layer: 48 heads x T x (K S, Q S, K^T Delta: 3 x 2 x 128 x 128)
+#if defined(GDN_CHUNK_PARITY_A3B)   // 32 value heads, 30 GDN layers
+    const double tf = (double) HV * (double) T * 3 * 2 * 128 * 128 * 1e-12;
+    std::printf("  T = %6lld one layer: old (l2 + recurrence + norm) %7.2f ms, new (prepare + chunks + norm) %7.2f ms  "
+                "%.2fx; x30 layers: %.0f -> %.0f ms (%.1f TFLOP/s on the state products)\n",
+                (long long) T, r0, r1, r0 / r1, 30 * r0, 30 * r1, tf / (r1 * 1e-3));
+#else
     const double tf = 48.0 * (double) T * 3 * 2 * 128 * 128 * 1e-12;
     std::printf("  T = %6lld one layer: old (l2 + recurrence + norm) %7.2f ms, new (prepare + chunks + norm) %7.2f ms  "
                 "%.2fx; x36 layers: %.0f -> %.0f ms (%.1f TFLOP/s on the state products)\n",
                 (long long) T, r0, r1, r0 / r1, 36 * r0, 36 * r1, tf / (r1 * 1e-3));
+#endif
 #if defined(GDN_CHUNK_PARITY_A3B)
     {   // the qwen4exp prompt chunk's call: BF16 qkv and z, the norm into an int8 plane (codes + per-token scales)
         uint16_t *qb = dalloc<uint16_t>((size_t) T * C), *zb = dalloc<uint16_t>((size_t) T * HV * S);
