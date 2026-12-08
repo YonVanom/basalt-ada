@@ -8,6 +8,7 @@
 // the new one in windows of a different size and stride). Checked:
 //   - the selected cells of every query (every one of the `cap` slots, from a common sentinel): new == old == ref;
 //   - the score rows below each query's n_bid: new == old, bitwise;
+// with the keys staged from FP32 and from the BF16 copy (qsa_pooled_bf16)
 //   - the group maxima: each written one equals the largest score's order bits of its group on the host (old rows).
 // Data: random normal keys and queries; scores with many exact zeros (relu of negative products: ties broken by the
 // block index only); pooled keys repeated in runs (exact ties of nonzero scores); every key the same (every score
@@ -65,7 +66,7 @@ const char* name_of(Data d) {
 }
 
 // one chunk: T queries ending at ctx (positions ctx - T .. ctx - 1); new path in windows of `win` queries
-void run_case(int64_t ctx, int64_t T, Data data, int64_t win, int64_t pooled_stride, bool check_groups) {
+void run_case(int64_t ctx, int64_t T, Data data, int64_t win, int64_t pooled_stride, bool check_groups, bool k16) {
     k::QsaShapes s = k::qsa_real_shapes();
     s.n_head = 16;
     const int64_t D = s.idx_dim, H = s.idx_n_head;
@@ -137,6 +138,13 @@ void run_case(int64_t ctx, int64_t T, Data data, int64_t win, int64_t pooled_str
     // context, as when a window's rows are sized for a later window)
     const int64_t stride = (nbid_last + 2 + 63) / 64 * 64 + 64;
     Buf sc_new((size_t) (win * stride) * 4);
+    // k16: the keys rounded to BF16 once (qsa_pooled_bf16) for every window, as the prompt path runs it
+    Buf keys16(k::qsa_pooled_bf16_bytes(nbid_last) + 16);
+    if (k16 && !k::qsa_pooled_bf16(d_pooled.as<float>(), pooled_stride, nbid_last, s, keys16.as<uint16_t>(), nullptr)) {
+        std::printf("FAIL %s ctx %lld: qsa_pooled_bf16 refused\n", name_of(data), (long long) ctx);
+        ++failures;
+        return;
+    }
     Buf groups(k::qsa_block_groups_bytes(win, stride));
     std::vector<float> rows_new((size_t) (T * cols), 0.f);
     std::vector<uint32_t> g_new;
@@ -153,8 +161,9 @@ void run_case(int64_t ctx, int64_t T, Data data, int64_t win, int64_t pooled_str
         const int64_t act = steps[(size_t) ((t0 + nb - 1) * k::kStepCount + k::kStepNBid)] + 1;
         ck(cudaMemset(sc_new.p, 0x7f, (size_t) (win * stride) * 4), "memset");
         ck(cudaMemset(groups.p, 0, k::qsa_block_groups_bytes(win, stride)), "memset");
-        if (!k::qsa_block_scores_bf16_groups(d_pooled.as<float>(), pooled_stride, d_q.as<float>() + t0 * H * D, st0, nb,
-                                             stride, s, sc_new.as<float>(), groups.as<uint32_t>(), nullptr, act) ||
+        if (!k::qsa_block_scores_bf16_groups(d_pooled.as<float>(), pooled_stride, k16 ? keys16.as<uint16_t>() : nullptr,
+                                             d_q.as<float>() + t0 * H * D, st0, nb, stride, s, sc_new.as<float>(),
+                                             groups.as<uint32_t>(), nullptr, act) ||
             !k::qsa_block_topk_groups(sc_new.as<float>(), groups.as<uint32_t>(), st0, nb, stride, cap, s,
                                       ids_new.as<int32_t>() + t0 * cap, nullptr, act)) {
             refused = true;
@@ -225,9 +234,9 @@ void run_case(int64_t ctx, int64_t T, Data data, int64_t win, int64_t pooled_str
         lv[st[k::kStepNKv] <= st[k::kStepWidth] ? 3 : nbid <= 4352 ? 0 : (nbid + 7) / 8 <= 4352 ? 1 : 2]++;
     }
     const bool ok = id_diff == 0 && ref_diff == 0 && row_diff == 0 && group_mismatch == 0;
-    std::printf("%s %-6s ctx %8lld T %5lld win %4lld stride %3lld: ids %lld differ (old vs ref %lld), rows %lld "
+    std::printf("%s %-6s %s ctx %8lld T %5lld win %4lld stride %3lld: ids %lld differ (old vs ref %lld), rows %lld "
                 "differ, groups %lld of %lld differ; queries identity %lld / level0 %lld / level1 %lld / level2 %lld\n",
-                ok ? "PASS" : "FAIL", name_of(data), (long long) ctx, (long long) T, (long long) win,
+                ok ? "PASS" : "FAIL", name_of(data), k16 ? "bf16 keys" : "fp32 keys", (long long) ctx, (long long) T, (long long) win,
                 (long long) pooled_stride, (long long) id_diff, (long long) ref_diff, (long long) row_diff,
                 (long long) group_mismatch, (long long) groups_checked, (long long) lv[3], (long long) lv[0],
                 (long long) lv[1], (long long) lv[2]);
@@ -247,21 +256,23 @@ int main(int argc, char** argv) {
     const bool quick = argc > 1 && std::string(argv[1]) == "quick";
     // contexts at the levels' edges: level 0 up to 4,352 blocks (17,408 cells), level 1 up to 8 x 4,352 blocks
     // (139,264 cells), level 2 beyond; a chunk from position 0 (identity selections first)
-    for (Data d : {Data::Random, Data::Zeros, Data::Runs, Data::Same, Data::Recent}) {
-        run_case(3000, 3000, d, 256, 128, true);              // from 0: identity, then the first selections
-        run_case(17408 + 7, 700, d, 96, 128, true);           // across 4,352 blocks (levels 0 and 1)
-        run_case(139264 + 41, 333, d, 160, 256, true);        // across 8 x 4,352 blocks (levels 1 and 2)
-        if (!quick) run_case(40000, 4097, d, 1024, 128, false);
-    }
-    run_case(8192, 8192, Data::Random, 4096, 128, true);
-    run_case(16411, 1, Data::Random, 32, 128, true);
-    run_case(262147, 1001, Data::Random, 512, 128, false);
-    run_case(1048576, 300, Data::Random, 128, 128, false);
-    run_case(1048576, 97, Data::Zeros, 64, 128, false);
-    run_case(1048576, 65, Data::Runs, 32, 256, false);
+    for (bool k16 : {false, true})
+        for (Data d : {Data::Random, Data::Zeros, Data::Runs, Data::Same, Data::Recent}) {
+            run_case(3000, 3000, d, 256, 128, true, k16);           // from 0: identity, then the first selections
+            run_case(17408 + 7, 700, d, 96, 128, true, k16);        // across 4,352 blocks (levels 0 and 1)
+            run_case(139264 + 41, 333, d, 160, 256, true, k16);     // across 8 x 4,352 blocks (levels 1 and 2)
+            if (!quick) run_case(40000, 4097, d, 1024, 128, false, k16);
+        }
+    run_case(8192, 8192, Data::Random, 4096, 128, true, true);
+    run_case(16411, 1, Data::Random, 32, 128, true, true);
+    run_case(262147, 1001, Data::Random, 512, 128, false, false);
+    run_case(262147, 1001, Data::Random, 512, 128, false, true);
+    run_case(1048576, 300, Data::Random, 128, 128, false, true);
+    run_case(1048576, 97, Data::Zeros, 64, 128, false, false);
+    run_case(1048576, 65, Data::Runs, 32, 256, false, true);
     if (!quick) {
-        run_case(524288, 2048, Data::Recent, 512, 128, false);
-        run_case(1048576, 512, Data::Recent, 256, 128, false);
+        run_case(524288, 2048, Data::Recent, 512, 128, false, true);
+        run_case(1048576, 512, Data::Recent, 256, 128, false, true);
     }
     std::printf("FAILURES: %d\n", failures);
     return failures ? 1 : 0;

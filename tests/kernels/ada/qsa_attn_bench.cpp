@@ -140,6 +140,9 @@ int run_ctx(int64_t ctx, int64_t T, int reps, const std::vector<std::string>& se
         float* scores = g.take<float>((size_t) (win * gstride));
         uint32_t* groups = g.take<uint32_t>(k::qsa_block_groups_bytes(win, gstride) / 4 + 1);
         int32_t* ids_new = g.take<int32_t>((size_t) (T * cap));
+        // the keys rounded to BF16 once a chunk (timed with the scores; BASALT_BENCH_K16=0: staged from FP32)
+        uint16_t* keys16 = g.take<uint16_t>(k::qsa_pooled_bf16_bytes(nbid_last) / 2 + 8);
+        const bool k16 = !(std::getenv("BASALT_BENCH_K16") && std::getenv("BASALT_BENCH_K16")[0] == '0');
         const uint64_t part_bytes = k::qsa_block_topk_part_scratch_bytes(win, cols);
         void* part = part_bytes ? (void*) g.take<uint8_t>(part_bytes) : nullptr;
         std::vector<double> t_sc, t_tk, t_nsc, t_ntk;
@@ -164,13 +167,17 @@ int run_ctx(int64_t ctx, int64_t T, int reps, const std::vector<std::string>& se
                     }
                 });
             }
+            if (k16)
+                nsc_ms += time_ms([&] {
+                    if (!k::qsa_pooled_bf16(pooled, D, nbid_last, s, keys16, nullptr)) std::exit(2);
+                });
             for (int64_t t0 = 0; t0 < T; t0 += win) {
                 const int64_t nb = std::min(win, T - t0);
                 const int32_t* st0 = d_steps + t0 * k::kStepCount;
                 const int64_t active = steps[(size_t) ((t0 + nb - 1) * k::kStepCount + k::kStepNBid)] + 1;
                 nsc_ms += time_ms([&] {
-                    if (!k::qsa_block_scores_bf16_groups(pooled, D, q_idx + t0 * H * D, st0, nb, gstride, s, scores,
-                                                         groups, nullptr, active)) {
+                    if (!k::qsa_block_scores_bf16_groups(pooled, D, k16 ? keys16 : nullptr, q_idx + t0 * H * D, st0, nb,
+                                                         gstride, s, scores, groups, nullptr, active)) {
                         std::fprintf(stderr, "qsa_block_scores_bf16_groups refused\n");
                         std::exit(2);
                     }

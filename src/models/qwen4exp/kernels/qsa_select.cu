@@ -1313,12 +1313,30 @@ bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const flo
 uint64_t qsa_block_groups_bytes(int64_t nq, int64_t stride) {
     return nq > 0 && stride > 0 ? (uint64_t) nq * (uint64_t) (stride / 8 + stride / 64) * sizeof(uint32_t) : 0;
 }
-bool qsa_block_scores_bf16_groups(const float* pooled, int64_t pooled_stride, const float* q_idx, const int32_t* steps,
-                                  int64_t nq, int64_t stride, const QsaShapes& s, float* scores, uint32_t* groups,
-                                  void* stream, int64_t active_blocks) {
+uint64_t qsa_pooled_bf16_bytes(int64_t n_blocks) {
+    return n_blocks > 0 ? (uint64_t) n_blocks * IDX_DIM * sizeof(uint16_t) : 0;
+}
+bool qsa_pooled_bf16(const float* pooled, int64_t pooled_stride, int64_t n_blocks, const QsaShapes& s, uint16_t* out,
+                     void* stream) {
+    if (n_blocks <= 0) return true;
+    if (s.idx_dim != IDX_DIM || out == nullptr || ((uintptr_t) out & 15) != 0 || pooled_stride % 4 != 0) return false;
+    const int64_t threads = n_blocks * (IDX_DIM / 4);
+    pooled_bf16_kernel<<<(unsigned) ((threads + 255) / 256), 256, 0, (cudaStream_t) stream>>>(pooled, pooled_stride,
+                                                                                            n_blocks, out);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "qsa_pooled_bf16: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+}
+bool qsa_block_scores_bf16_groups(const float* pooled, int64_t pooled_stride, const uint16_t* pooled16,
+                                  const float* q_idx, const int32_t* steps, int64_t nq, int64_t stride,
+                                  const QsaShapes& s, float* scores, uint32_t* groups, void* stream,
+                                  int64_t active_blocks) {
     if (nq <= 0) return true;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * BF_QT ||
-        stride <= 0 || stride % 64 != 0 || groups == nullptr)
+        stride <= 0 || stride % 64 != 0 || groups == nullptr || (pooled16 && ((uintptr_t) pooled16 & 15) != 0))
         return false;
     if (!tc_device_ok()) return false;
     static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
@@ -1326,7 +1344,9 @@ bool qsa_block_scores_bf16_groups(const float* pooled, int64_t pooled_stride, co
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(block_scores_bf16_groups_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        if (cudaFuncSetAttribute(block_scores_bf16_groups_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 BF_GROUPS_SMEM) != cudaSuccess ||
+            cudaFuncSetAttribute(block_scores_bf16_groups_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  BF_GROUPS_SMEM) != cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -1343,9 +1363,13 @@ bool qsa_block_scores_bf16_groups(const float* pooled, int64_t pooled_stride, co
     if (stripes < 1) stripes = 1;
     uint32_t* g8 = groups;
     uint32_t* g64 = groups + nq * (stride / 8);
-    block_scores_bf16_groups_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_GROUPS_SMEM,
-                                      (cudaStream_t) stream>>>(pooled, pooled_stride, q_idx, steps, nq, stride, reach,
-                                                               scores, g8, g64);
+    const dim3 grid((unsigned) stripes, (unsigned) tiles);
+    if (pooled16)
+        block_scores_bf16_groups_kernel<true><<<grid, 256, BF_GROUPS_SMEM, (cudaStream_t) stream>>>(
+            pooled, pooled_stride, pooled16, q_idx, steps, nq, stride, reach, scores, g8, g64);
+    else
+        block_scores_bf16_groups_kernel<false><<<grid, 256, BF_GROUPS_SMEM, (cudaStream_t) stream>>>(
+            pooled, pooled_stride, pooled16, q_idx, steps, nq, stride, reach, scores, g8, g64);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "qsa_block_scores_bf16_groups: %s", cudaGetErrorString(e));

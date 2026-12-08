@@ -22,6 +22,7 @@ constexpr int GITEMS = 17;                // keys a thread a level
 constexpr int GCAP = GITEMS * PT;         // 4,352 >= 8 * KMAX
 constexpr int GSORT = 1024;               // the emit's sort (>= KMAX)
 static_assert(8 * KMAX <= GCAP && KMAX <= GSORT, "a level holds the groups of K kept ones");
+static_assert(kQsaGroupsMaxBlocks == (int64_t) GCAP * 64, "qsa_select.hpp states the reach");
 
 // select_topk_fast without its 16-item limit (the 32-bit item masks hold up to 32 items; a level's tie list is the
 // fast path's boundary bin, at most 128 keys): the same function
