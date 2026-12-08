@@ -925,6 +925,10 @@ bool launch_attn(const void* q, const QsaAttnPools& pools, const UnionTile* tile
     return true;
 }
 
+#if BASALT_CUDA_CC == 89
+#include "qsa_prompt_union_ada.inc"
+#endif
+
 template <bool BF>
 bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, const void* q_full, uint16_t* out16,
@@ -954,6 +958,17 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
     const bool gate = q_full != nullptr;
     bool ok;
     // the tiles within the cap walk their union; the wider ones take split-D, per query
+#if BASALT_CUDA_CC == 89
+    // Ada: split-D for INT8 KV is split_ada_kernel (bit for bit split_d's results; BASALT_QSA_ADA_ATTN=old: split_d)
+    if (q8) ok = gate ? launch_attn<true, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+                            launch_split_ada<true, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
+                      : launch_attn<true, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+                            launch_split_ada<true, false, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
+    else ok = gate ? launch_attn<false, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+                         launch_split_d<false, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
+                   : launch_attn<false, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+                         launch_split_d<false, false, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
+#else
     if (q8) ok = gate ? launch_attn<true, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
                             launch_split_d<true, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
                       : launch_attn<true, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
@@ -962,6 +977,7 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
                          launch_split_d<false, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
                    : launch_attn<false, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
                          launch_split_d<false, false, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
+#endif
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "qsa_prompt_attn_union: %s", cudaGetErrorString(e));
@@ -979,6 +995,9 @@ void qsa_prompt_union_warm() {
     // the int8 KV's gated kernels (the prompt's default): their first call otherwise loads them inside the first prompt
     (void) union_attn_ready<true, true, true>();
     (void) split_d_ready<true, true, true>();
+#if BASALT_CUDA_CC == 89
+    (void) split_ada_ready<true, true>();
+#endif
 }
 uint64_t qsa_prompt_union_scratch_bytes(int64_t n_q) {
     // the tiles, then RowQ's per-row counters and part amaxes (up to 8 KV heads)
