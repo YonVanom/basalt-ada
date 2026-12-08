@@ -15,13 +15,15 @@
 //   level 1: the K best of the 8-block groups in those (up to 8 K keys),
 //   level 0: the K best of the blocks in those (up to 8 K keys),
 // each an exact select over at most GCAP unique keys (select_topk / the fast histogram of qsa_topk_part.cu: the K
-// largest of a set, in any order). A query starts at the lowest level whose whole set fits GCAP. The kept blocks are
-// sorted by index and their cells written as emit_cells writes them.
+// largest of a set; here only the smallest of them, tau, is taken from it). A query starts at the lowest level whose
+// whole set fits GCAP. A level's keys are in index order (ascending groups or blocks), and the kept ones (the keys at
+// or above tau) are compacted in that order, so the next level's keys are in index order again and the kept blocks
+// come out ascending: their cells are written as emit_cells writes them, without a sort.
 
 constexpr int GITEMS = 17;                // keys a thread a level
 constexpr int GCAP = GITEMS * PT;         // 4,352 >= 8 * KMAX
-constexpr int GSORT = 1024;               // the emit's sort (>= KMAX)
-static_assert(8 * KMAX <= GCAP && KMAX <= GSORT, "a level holds the groups of K kept ones");
+static_assert(8 * KMAX <= GCAP, "a level holds the groups of K kept ones");
+static_assert(GITEMS * (PT / 32) <= PT, "one scan ranks the kept keys");
 static_assert(kQsaGroupsMaxBlocks == (int64_t) GCAP * 64, "qsa_select.hpp states the reach");
 
 // select_topk_fast without its 16-item limit (the 32-bit item masks hold up to 32 items; a level's tie list is the
@@ -111,13 +113,13 @@ __device__ __forceinline__ uint64_t group_key(uint32_t bits, int g) {
 }
 
 // one CTA per query
-__global__ void __launch_bounds__(PT) group_select_kernel(const float* __restrict__ scores,
+__global__ void __launch_bounds__(PT, 3) group_select_kernel(const float* __restrict__ scores,
                                                           const uint32_t* __restrict__ g8,
                                                           const uint32_t* __restrict__ g64,
                                                           const int32_t* __restrict__ steps, int64_t stride,
                                                           int64_t cap, int32_t* __restrict__ ids) {
     __shared__ Selection m;
-    __shared__ uint32_t order[GSORT];
+    __shared__ int rank_base[GITEMS * (PT / 32)];
     const int64_t qi = blockIdx.x;
     const Query q = query_of(steps, qi);
     int32_t* out = ids + qi * cap;
@@ -157,11 +159,59 @@ __global__ void __launch_bounds__(PT) group_select_kernel(const float* __restric
             keys[j] = i < ng64 ? group_key(__ldg(k64 + i), i) : 0ull;
         }
     }
+    // key i of a level is item j = i / PT of thread i % PT: in index order, items come j-major
+    const int lane = tid & 31, warp = tid >> 5;
     for (;;) {
-        select_topk_fast_ada(keys, count, q.K, m.s, [&](int r, uint64_t k) { m.sel[r] = k; });
+        // the K-th best key (the smallest kept one): every key at or above it is kept, and no other
+        if (tid == 0) m.low = ~0ull;
         __syncthreads();
-        if (level == 0) break;
-        // the next level: the 8 parts (8-block groups or blocks) of each kept group
+        uint64_t mine = ~0ull;
+        select_topk_fast_ada(keys, count, q.K, m.s, [&](int, uint64_t k) { mine = k < mine ? k : mine; });
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const uint64_t other = __shfl_xor_sync(0xffffffffu, mine, o);
+            mine = other < mine ? other : mine;
+        }
+        if (lane == 0) atomicMin(&m.low, (unsigned long long) mine);
+        __syncthreads();
+        const uint64_t tau = m.low;
+        // the kept keys in index order: their rank = the kept keys of earlier items, then of earlier warps and lanes
+        unsigned in[GITEMS];
+#pragma unroll
+        for (int j = 0; j < GITEMS; ++j) {
+            in[j] = __ballot_sync(0xffffffffu, keys[j] >= tau);
+            if (lane == 0) rank_base[j * (PT / 32) + warp] = __popc(in[j]);
+        }
+        __syncthreads();
+        {
+            const int c = tid < GITEMS * (PT / 32) ? rank_base[tid] : 0;
+            int excl;
+            Scan(m.s.temp.scan).ExclusiveSum(c, excl);
+            __syncthreads();
+            if (tid < GITEMS * (PT / 32)) rank_base[tid] = excl;
+            __syncthreads();
+        }
+        const unsigned below = (1u << lane) - 1u;
+        if (level == 0) {
+            // the kept blocks ascending: the r-th gives cells from r RB, the K-th best (tau) only its first last_cells
+            const int last = key_id(tau);
+#pragma unroll
+            for (int j = 0; j < GITEMS; ++j)
+                if (in[j] & (1u << lane)) {
+                    const int r = rank_base[j * (PT / 32) + warp] + __popc(in[j] & below);
+                    const int b = key_id(keys[j]);
+                    int at = r * RB;
+                    if (b > last) at -= RB - q.last_cells;
+                    const int nc = b == last ? q.last_cells : RB;
+                    for (int k = 0; k < nc; ++k) out[at + k] = b * RB + k;
+                }
+            break;
+        }
+#pragma unroll
+        for (int j = 0; j < GITEMS; ++j)
+            if (in[j] & (1u << lane)) m.sel[rank_base[j * (PT / 32) + warp] + __popc(in[j] & below)] = keys[j];
+        __syncthreads();
+        // the next level: the 8 parts (8-block groups or blocks) of each kept group, in index order again
         const int kept = min(count, q.K);
         int valid = 0;
 #pragma unroll
@@ -184,38 +234,6 @@ __global__ void __launch_bounds__(PT) group_select_kernel(const float* __restric
         Scan(m.s.temp.scan).ExclusiveSum(valid, ignore, count);
         __syncthreads();
         --level;
-    }
-    // the K kept blocks by index; the smallest key gives its first last_cells cells
-    if (tid == 0) m.low = ~0ull;
-    __syncthreads();
-    for (int i = tid; i < GSORT; i += PT) {
-        if (i < q.K) {
-            order[i] = (uint32_t) key_id(m.sel[i]);
-            atomicMin(&m.low, (unsigned long long) m.sel[i]);
-        } else {
-            order[i] = 0xffffffffu;
-        }
-    }
-    __syncthreads();
-    for (int k = 2; k <= GSORT; k <<= 1)
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            for (int p = tid; p < GSORT / 2; p += PT) {
-                const int i = 2 * p - (p & (j - 1)), o = i + j;
-                const uint32_t a = order[i], b = order[o];
-                if ((a > b) == ((i & k) == 0)) {
-                    order[i] = b;
-                    order[o] = a;
-                }
-            }
-            __syncthreads();
-        }
-    const int last = key_id((uint64_t) m.low);
-    for (int r = tid; r < q.K; r += PT) {
-        const int b = (int) order[r];
-        int at = r * RB;
-        if (b > last) at -= RB - q.last_cells;
-        const int nc = b == last ? q.last_cells : RB;
-        for (int k = 0; k < nc; ++k) out[at + k] = b * RB + k;
     }
     const int head = q.width - q.tail_cells;
     for (int k = tid; k < q.tail_cells; k += PT) out[head + k] = q.n_bid * RB + k;
