@@ -3,6 +3,7 @@
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "resident_plan.cuh"
 #include "basalt/kernels/gdn_commit.cuh"
@@ -478,7 +479,13 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
             const uint64_t take = min(min(o1 - o, pf.n[r] - ro), (uint64_t) 32768);
             const char* src = (const char*) pf.p[r] + ro;
             if (take >= 16) {
+#if BASALT_ADA_DEVICE
+                // Ada: no bulk prefetch; one L2 prefetch per 128-byte line of the range
+                for (uint64_t b = 0; b < (take & ~15ull); b += 128)
+                    asm volatile("prefetch.global.L2 [%0];" ::"l"(src + b) : "memory");
+#else
                 asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) (take & ~15ull)) : "memory");
+#endif
                 last = src + (take & ~15ull) - 16;
             }
             o += take;

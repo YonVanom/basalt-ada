@@ -11,6 +11,7 @@
 // beta, and the others read them the same way.  The state and every constant are loaded before the grid
 // dependency wait (the window never writes the state).
 #include "basalt/kernels/gdn_window.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
@@ -205,6 +206,15 @@ using DmRecClusterPtr = void*;
 #define DM_REC_NO_CLUSTERS 0
 using DmRecClusterPtr = cg::cluster_group*;
 #endif
+// Ada (sm_89) port: no clusters.  The four blocks of a head's cluster become the four thread rows (threadIdx.y = rank)
+// of one 512-thread block (rec_cta_kernel): each row runs rec_block's per-rank code unchanged, the gates and the sums of
+// squares that the cluster pushes through distributed shared memory are written once into the block's shared memory,
+// and the cluster barriers become block barriers.  Same operations in the same order: the same bits.
+#if BASALT_ADA && DM_REC_NO_CLUSTERS
+#define DM_REC_ADA_CTA 1
+#else
+#define DM_REC_ADA_CTA 0
+#endif
 
 // One block of a head's cluster.  `head` = the launch's value head (head_map), `rank` = its column group.  SPLIT: no cluster and no z; the
 // head's raw output goes to a.o for dec_gdn_rec_norm.
@@ -268,12 +278,21 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
                 }
             }
             asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");   // waited on before the gates are read
+#elif DM_REC_ADA_CTA
+        } else {   // Ada: a token per warp of the block's four rows, into the gates the rows share
+            for (int t = rank * RG + rg; t < T; t += 4 * RG) {
+                float al, be;
+                ab_pair<NJ>(a, sm.wab, t, lane, dt, sa, al, be);
+                if (lane == 0) { sm.g[t] = al; sm.b[t] = be; }
+            }
 #endif
         }
     }
     pdl_wait();
 #if !DM_REC_NO_CLUSTERS
     if constexpr (!SPLIT) asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+#elif DM_REC_ADA_CTA
+    if constexpr (!SPLIT) __syncthreads();   // every row's gates
 #endif
     stamp(a, 2);
 
@@ -485,11 +504,33 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
         }
         stamp(a, 8);
         stamp(a, 9);
+#elif DM_REC_ADA_CTA
+        // every row's sums of squares into the block's shared memory (lane t of warp 0: token t), one block barrier
+        if (rg == 0 && lane < T) sm.wsum[lane][rank] = wsum_t;
+        __syncthreads();
+        stamp(a, 7);
+        // ---- the gated RMS norm and the q8_1 of the output: one warp, one q8_1 block per token
+        if (rg == 0) {
+#pragma unroll
+            for (int t = 0; t < MAXT; ++t) {
+                if (t >= T) break;
+                const float ss = sm.wsum[t][0] + sm.wsum[t][1] + sm.wsum[t][2] + sm.wsum[t][3];
+                norm_q8(a, t, head, hm.nvl, rank, lane, sm.oc[t][lane], ss, gam, zz[t]);
+            }
+        }
+        stamp(a, 8);
+        stamp(a, 9);
 #endif  // !DM_REC_NO_CLUSTERS
     }
 }
 
-#if !DM_REC_NO_CLUSTERS
+#if BASALT_ADA
+// Ada: the cluster kernels exist only to fail loudly; dec_gdn_rec launches rec_cta_kernel instead
+template<int MAXT, int NJ>
+__global__ void __launch_bounds__(S) rec_kernel(const DecRecArgs, int) { __trap(); }
+template<int NJ>
+__global__ void __launch_bounds__(S) rec_tree32_kernel(const DecRecArgs, int) { __trap(); }
+#elif !DM_REC_NO_CLUSTERS
 template<int MAXT, int NJ>
 __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_kernel(const DecRecArgs a, int T) {
     __shared__ RecSmem<NJ, rec_rows(MAXT)> sm;
@@ -536,9 +577,82 @@ __device__ __forceinline__ DecRecArgs seg_args(const DecRecArgs& a0, const SegRo
     return a;
 }
 
+#if BASALT_ADA
+// Ada: rec_kernel's four blocks of a head as one block of four thread rows (DM_REC_ADA_CTA).  The rows share the
+// head's q/k rows, L2 partials, gates, sums of squares and alpha/beta weights (each row writes the same values there
+// as the others: the same operations on the same inputs); each keeps its own v columns, reductions and outputs.
+template<int NJ, int M>
+struct AdaRecShared {
+    float qn[M][S], kn[M][S];
+    float part[2][M][RG];
+    float g[M], b[M];
+    float wsum[M][4];
+    uint4 wab[2][32 * NJ];
+};
+template<int M>
+struct AdaRecRow {
+    float v[M][32];
+    float red_kv[RG][32], red_o[RG][32];
+    float oc[M][32];
+};
+// what rec_block reads as its shared memory: the block's shared part and the row's own
+template<int NJ, int M>
+struct AdaRecView {
+    float (&qn)[M][S];
+    float (&kn)[M][S];
+    float (&v)[M][32];
+    float (&red_kv)[RG][32];
+    float (&red_o)[RG][32];
+    float (&part)[2][M][RG];
+    float (&g)[M];
+    float (&b)[M];
+    float (&oc)[M][32];
+    float (&wsum)[M][4];
+    uint4 (&wab)[2][32 * NJ];
+};
+template<int NJ, int M>
+__host__ __device__ constexpr size_t ada_rec_smem() { return sizeof(AdaRecShared<NJ, M>) + 4 * sizeof(AdaRecRow<M>); }
+
+#if DM_REC_ADA_CTA
+template<int MAXT, int NJ>
+__device__ __forceinline__ void rec_cta(const DecRecArgs& a, int T, int head, unsigned char* smem) {
+    constexpr int M = rec_rows(MAXT);
+    auto& sh = *reinterpret_cast<AdaRecShared<NJ, M>*>(smem);
+    auto& rw = reinterpret_cast<AdaRecRow<M>*>(smem + sizeof(AdaRecShared<NJ, M>))[threadIdx.y];
+    AdaRecView<NJ, M> sm{sh.qn, sh.kn, rw.v, rw.red_kv, rw.red_o, sh.part, sh.g, sh.b, rw.oc, sh.wsum, sh.wab};
+    rec_block<MAXT, NJ, false, false, AdaRecView<NJ, M>>(a, T, head, (int) threadIdx.y, sm, nullptr);
+}
+#endif
+
+// block x = value head x of the head map, dim (S, 4), ada_rec_smem bytes of dynamic shared memory
+template<int MAXT, int NJ>
+__global__ void __launch_bounds__(4 * S, 1) rec_cta_kernel(const DecRecArgs a, int T) {
+#if DM_REC_ADA_CTA
+    extern __shared__ __align__(16) unsigned char ada_rec_dyn[];
+    rec_cta<MAXT, NJ>(a, T, (int) blockIdx.x, ada_rec_dyn);
+#endif
+}
+// over a segmented window (rec_seg_kernel's rows): block (head x, window row y)
+template<int MAXT, int NJ>
+__global__ void __launch_bounds__(4 * S, 1) rec_cta_seg_kernel(const DecRecArgs a0, const SegRow* rows, size_t state_off,
+                                                               const SegDst* dst, size_t off_c, size_t off_hv) {
+#if DM_REC_ADA_CTA
+    const SegRow r = rows[blockIdx.y];
+    if (r.j != 0) return;
+    extern __shared__ __align__(16) unsigned char ada_rec_dyn[];
+    rec_cta<MAXT, NJ>(seg_args(a0, r, state_off, dst, off_c, off_hv), r.n, (int) blockIdx.x, ada_rec_dyn);
+#endif
+}
+template<int MAXT, int NJ>
+__global__ void __launch_bounds__(S) rec_seg_kernel(const DecRecArgs, const SegRow*, size_t, const SegDst*, size_t, size_t) {
+    __trap();
+}
+#endif  // BASALT_ADA
+
 // rec_kernel over a segmented window: cluster row y is a window row, of which only a segment's first works, on the
 // segment's rows and state
-#if !DM_REC_NO_CLUSTERS
+#if BASALT_ADA
+#elif !DM_REC_NO_CLUSTERS
 template<int MAXT, int NJ>
 __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(const DecRecArgs a0, const SegRow* rows,
                                                                               size_t state_off, const SegDst* dst,
@@ -549,6 +663,9 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(co
     cg::cluster_group cl = cg::this_cluster();
     rec_block<MAXT, NJ, false>(seg_args(a0, r, state_off, dst, off_c, off_hv), r.n, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
 }
+#endif
+// the split segment kernels and the gates need no cluster: an Ada build compiles them too
+#if !DM_REC_NO_CLUSTERS || BASALT_ADA
 
 // a 4-byte cp.async into shared memory (the segment kernels gather their rows with these, all in flight together)
 __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
@@ -850,6 +967,42 @@ static void by_width(int n_embd, int max_t, L launch) {
 template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
+#if BASALT_ADA
+// Ada: the block-per-head kernels with their shared memory, by_width's choice by rows and width (and the dense width's
+// 32-row tree window, rec_tree32_kernel's)
+template<int MAXT, int NJ> struct CtaK {
+    static constexpr auto f = rec_cta_kernel<MAXT, NJ>;
+    static constexpr int smem = (int) ada_rec_smem<NJ, rec_rows(MAXT)>();
+};
+template<int MAXT, int NJ> struct CtaSegK {
+    static constexpr auto f = rec_cta_seg_kernel<MAXT, NJ>;
+    static constexpr int smem = (int) ada_rec_smem<NJ, rec_rows(MAXT)>();
+};
+static_assert(ada_rec_smem<20, 32>() <= 99 * 1024, "the widest Ada window kernel fits the opt-in shared memory");
+template<template<int, int> class K, int NJ, class L>
+static void ada_by_rows(int max_t, L launch) {
+    if (max_t <= 2) launch(K<2, NJ>{}); else if (max_t <= 4) launch(K<4, NJ>{}); else if (max_t <= 8) launch(K<8, NJ>{});
+    else if (max_t <= 16) launch(K<16, NJ>{});
+    else if constexpr (NJ == 20) launch(K<32, NJ>{});
+}
+template<template<int, int> class K, class L>
+static void ada_by_width(int n_embd, int max_t, L launch) {
+    if (n_embd == 5120) ada_by_rows<K, 20>(max_t, launch);
+    else if (n_embd == 2048) ada_by_rows<K, 8>(max_t, launch);
+    else ada_by_rows<K, 10>(max_t, launch);
+}
+template<class K, class... Args>
+static void ada_launch(dim3 grid, cudaStream_t s, Args... args) {
+    if constexpr (K::smem > 48 * 1024) {
+        static bool attr_set = false;   // one card (the Ada build runs one)
+        if (!attr_set) {
+            cudaFuncSetAttribute(K::f, cudaFuncAttributeMaxDynamicSharedMemorySize, K::smem);
+            attr_set = true;
+        }
+    }
+    launch_pdl(K::f, grid, dim3(S, 4), (size_t) K::smem, s, args...);
+}
+#endif
 
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
@@ -858,6 +1011,11 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
         basalt::log::error("basalt", "dec_gdn_rec: invalid arguments");
         std::exit(1);
     }
+#if BASALT_ADA
+    ada_by_width<CtaK>(a.n_embd, n_tok, [&](auto k) {
+        ada_launch<decltype(k)>(dim3((unsigned) mapped_heads(a)), (cudaStream_t) stream, a, n_tok);
+    });
+#else
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
     if (n_tok > 16 && a.n_embd == 5120) {
@@ -871,6 +1029,7 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     } else {
         by_width<RecK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
     }
+#endif
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec: %s", cudaGetErrorString(e)); std::exit(1); }
 }
@@ -882,9 +1041,16 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
         basalt::log::error("basalt", "dec_gdn_rec_seg: invalid arguments");
         std::exit(1);
     }
+#if BASALT_ADA
+    ada_by_width<CtaSegK>(a.n_embd, max_n, [&](auto k) {
+        ada_launch<decltype(k)>(dim3((unsigned) a.h_v, (unsigned) n_rows), (cudaStream_t) stream, a, rows, state_off, dst, off_c,
+                                off_hv);
+    });
+#else
     const dim3 grid((unsigned) (a.h_v * 4), (unsigned) n_rows), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
     by_width<SegK>(a.n_embd, max_n, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv); });
+#endif
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg: %s", cudaGetErrorString(e)); std::exit(1); }
 }
