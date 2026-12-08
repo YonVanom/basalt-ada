@@ -1,0 +1,66 @@
+# Ada port — integration status
+
+Branch `ada-sm89`. One RTX 4090 (24 GB, sm_89, PCIe 4.0 x16), i7-8700K (AVX2), 46 GiB RAM, CUDA 13.3, GCC 13.
+Pack: `Qwen4-35B-A3B-NVFP4.basalt` (jesdga/Qwen4-35B-A3B-Basalt, sha256 09bc931b...d07c0), `--kv int8`.
+
+## What was merged
+
+| Workstream | Status file | Result |
+| --- | --- | --- |
+| foundation | this file | sm_89 accepted (`BASALT_CUDA_CC` 89, `BASALT_ADA`, `BASALT_ADA_DEVICE`), "a"-arch targets mapped to `89-real`, software E2M1 / bf16x2 conversions (`ada_cvt.cuh`, every input tested) |
+| WS-FP8 | STATUS-fp8.md | hyper-connection reads (`hc_fp8_mix_read`), `fp8_a8_gemm_f32`, hc8 without clusters; FP8 products exact through f16 MMA (sm_89's e4m3 MMA drops small products) |
+| WS-I8 | STATUS-i8.md | sm_89 int8 GEMM (bitwise the Blackwell kernel's results), `mid_chain` / TMA `dense_tc` / `qsa_mid` gated off with trap bodies |
+| WS-GDN | STATUS-gdn.md | cluster-free decode recurrence (bitwise), prompt chunk kernel on sm_80 mbarriers, window routing by size |
+| WS-FP4 | STATUS-fp4.md | prompt experts on MMQ at every chunk size, window GEMMs and prompt attention on sm_89 |
+| integration | this file | exact FP8 in the prompt's `gr_up_mix_q`; no all-resident (tile-expert) windows on sm_89 |
+
+## Integration fixes
+
+- `src/models/qwen4exp/prefill/kernels_body.inc`: `uq_mma` (float) used the plain e4m3 MMA, which on sm_89 drops products
+  far below its block's largest (WS-FP8's measurement). It now uses `fp8_tma::mma_fp8_e4m3`'s exact f16 form on Ada.
+- `src/models/qwen4exp/decode/verify/lifecycle.cpp`: with every expert resident in VRAM the engine ran the zero-doorbell
+  graph with the tile experts (`expert_tile.cuh` / `expert_tma.cuh`), which have no sm_89 body and trap. The 32 GiB pack's
+  experts (~17 GB) can all fit on a 24 GB card at short contexts, so this was reachable. An Ada build keeps the doorbell
+  graph with the device-planned glue and the dp4a experts, the configuration every workstream tested.
+
+## End-to-end validation (engine on the 4090)
+
+Wikitext-2, 100 chunks of 512, rows 256-510 scored, against a llama.cpp base from unsloth's Q8_0 GGUF
+(`llama-perplexity --kl-divergence-base`, base PPL 7.504):
+
+| Model on the 4090 | PPL ratio | KLD mean | KLD median | KLD p99 | Same top-1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Basalt Ada port, NVFP4 pack (`tools/ppl_gate.py`, T 3) | 1.0082 | 0.0758 | 0.0288 | 0.816 | 88.70% |
+| llama.cpp, unsloth UD-IQ4_XS (for scale) | 1.0098 | 0.0670 | 0.0239 | 0.715 | 89.56% |
+
+The two 4-bit quantizations of the same model land close together; a wrong kernel shows KLD many times larger.
+
+Greedy identity (docs/precision/quality.md, "Greedy identity"): 20 chunks at verify-window widths 1, 3 and 7 with
+`--adapt-swaps 0`: 5,100 of 5,100 rows bitwise identical between every pair of widths.
+
+Served: Claude Code edit-and-run task, and an MCP tool call with every MCP tool's schema in the prompt (137k tokens), both
+correct through `/v1/messages`.
+
+## Speed on the 4090
+
+`basalt-bench -t conv,struct,prose -p 16384,32768 -- --kv int8 --max-context 262144` (DFlash 2 drafting, the default):
+
+| test | 4090 (this port) | RTX 5090 (docs/models/qwen4-35b-a3b.md) |
+| --- | ---: | ---: |
+| tg conv | 293 tok/s (accept 68.9%) | 445 |
+| tg struct | 520 tok/s (accept 94.3%) | 1,080 |
+| tg prose | 245 tok/s (accept 61.0%) | 369 |
+| pp16384 | 11,162 tok/s | 32,715 |
+| pp32768 | 15,342 tok/s | 31,173 |
+
+Served at `--max-context 1048576` (elastic KV, 11.9 GiB ceiling): a 26k-token prompt read at 12,403 tok/s then 274 tok/s
+generation; a 607,008-token prompt read in 44 s (13,776 tok/s), needle found, 134 tok/s generation at that depth.
+
+## Known differences from Blackwell
+
+- Prompt chunks of 1,024+ tokens run the experts as W4A8 (MMQ) instead of W4A4 FP4 tensor cores: not lower precision,
+  but not bitwise Blackwell's.
+- FP8 products are computed exactly per 32-wide block (f16 MMA) and accumulated in FP32, as documented for Blackwell.
+- No zero-doorbell graph and no tile experts, even when every expert is resident.
+- cuBLAS BF16/F16 prompt products can depend on the chunk width on sm_89 (see STATUS-tests.md).
+- Not ported (non-goals): multi-GPU modes, vision/video, other models' FP4/FP8 prompt products (they refuse sm_89).
