@@ -150,6 +150,73 @@ __global__ void gather_q8_kernel(const uint4* __restrict__ src, int64_t src_rows
 
 unsigned blocks(int64_t n) { return (unsigned) ((n + 255) / 256); }
 
+#if BASALT_CUDA_CC == 89
+// Ada port (WS-MOE): swiglu_kernel<false> and then quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4> (quantize.cu) in one pass:
+// each thread forms 4 consecutive H values with swiglu_kernel's expression and quantizes them with quantize_mmq_q8_1's,
+// so H never goes to memory.  The same bytes in `y` as swiglu() into H and quantize(H, nullptr, y, ...): this file and
+// quantize.cu build with the same flags (--use_fast_math), and the tests compare the bytes.
+static __device__ __forceinline__ signed char ada_q8_clamp(const float v) {   // quantize.cu's mmq_q8_clamp
+    const float r = roundf(v);
+    return (signed char) (r > 127.0f ? 127.0f : r < -127.0f ? -127.0f : isnan(r) ? 0.0f : r);
+}
+
+__global__ void swiglu_quantize_d4_kernel(const float* __restrict__ gu, void* __restrict__ vy, const int64_t n_ff,
+                                          const int64_t ne0, const bool interleaved, const float4* __restrict__ tail,
+                                          const int32_t* __restrict__ bounds, const int n) {
+    const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
+    if (i0 >= ne0) return;
+    const int64_t r = blockIdx.x;   // the row (quantize's blockIdx.x, swiglu's i / n_ff)
+
+    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (i0 < n_ff) {
+        const float* row = gu + r * 2 * n_ff;
+        float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (tail != nullptr) {
+            int q = 0;
+            while (q + 1 < n && bounds[q + 1] <= r) ++q;
+            s = tail[q];
+        }
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int64_t k = i0 + e;
+            float g = interleaved ? row[2 * k] : row[k], u = interleaved ? row[2 * k + 1] : row[n_ff + k];
+            if (tail == nullptr) {
+                v[e] = g / (1.0f + __expf(-g)) * u;
+            } else {
+                g *= s.x;
+                u *= s.y;
+                v[e] = g / (1.0f + __expf(-g)) * u * s.z;
+            }
+        }
+    }
+
+    const int64_t k_block = i0 / QK8_1_MMQ;
+    const int64_t iqs     = i0 % QK8_1_MMQ;
+    float amax = fabsf(v[0]);
+    amax = fmaxf(amax, fabsf(v[1]));
+    amax = fmaxf(amax, fabsf(v[2]));
+    amax = fmaxf(amax, fabsf(v[3]));
+#pragma unroll
+    for (int offset = 32/8; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+    }
+    float d = 0.0f;
+    char4 q = make_char4(0, 0, 0, 0);
+    if (amax > 0.0f) {
+        const float d_inv = 127.0f / amax;
+        d = 1.0f / d_inv;
+        q.x = ada_q8_clamp(v[0] * d_inv);
+        q.y = ada_q8_clamp(v[1] * d_inv);
+        q.z = ada_q8_clamp(v[2] * d_inv);
+        q.w = ada_q8_clamp(v[3] * d_inv);
+    }
+    block_q8_1_mmq* y = (block_q8_1_mmq*) vy;
+    const int64_t ib = k_block * gridDim.x + blockIdx.x;
+    ((char4*) y[ib].qs)[iqs / 4] = q;
+    if (iqs % 32 == 0) y[ib].d4[iqs / 32] = d;
+}
+#endif
+
 // f(std::integral_constant<ggml_type, t>) for a type `supported` names.
 template <class F>
 void with_type(ggml_type t, F&& f) {
@@ -415,6 +482,21 @@ void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interlea
                                                                  0.0f, 0.0f, form.row_expert, ts);
     ck(cudaGetLastError(), "swiglu");
 }
+
+#if BASALT_CUDA_CC == 89
+bool swiglu_quantize(const float* gu, void* xq, int d_type, int64_t rows, int64_t n_ff, bool interleaved, void* stream,
+                     const float* tail, const int32_t* bounds, int n) {
+    if (!mmq_ada_on() || mmq_get_q8_1_ds_layout((ggml_type) d_type) != MMQ_Q8_1_DS_LAYOUT_D4 || n_ff % 4 != 0) return false;
+    if (rows <= 0) return true;
+    if (bounds == nullptr || n <= 0) tail = nullptr;   // swiglu()'s rule
+    const int64_t ne0 = pad512(n_ff);
+    const dim3 grid((unsigned) rows, (unsigned) ((ne0 + 4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ)), 1);
+    swiglu_quantize_d4_kernel<<<grid, CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 0, (cudaStream_t) stream>>>(
+        gu, xq, n_ff, ne0, interleaved, (const float4*) tail, bounds, n);
+    ck(cudaGetLastError(), "swiglu_quantize");
+    return true;
+}
+#endif
 
 void gather_q8(const void* xq, int64_t src_rows, const int32_t* ids, void* dst, int64_t rows, int64_t cols, void* stream) {
     if (rows <= 0) return;

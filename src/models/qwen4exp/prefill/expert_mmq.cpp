@@ -7,15 +7,34 @@
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
+#include "basalt/core/cuda_cc.hpp"   // BASALT_ADA
 #include <algorithm>
 #include <cstring>
 
 namespace basalt::prefill {
 using namespace detail;
 
+#if BASALT_ADA
+namespace {
+// Ada port (WS-MOE): the gate/up products read the layer's activations as one q8_1 row a token, through the routed
+// rows' token table (mmq::Product::y_rows, the sm_89 MMQ kernel), instead of one quantized copy a routed row (top-8:
+// 8 copies): the same bytes reach the products, so the same bits.  BASALT_ADA_MMQ=0 (mmq::ada_kernels(false)) keeps
+// the routed copies and llama.cpp's mul_mat_q.
+bool gu_token_rows(int gate_type, int up_type, int64_t n_ff, int64_t n_embd, const void* xq) {
+    return mmq::ada_rows(gate_type, 2 * n_ff, n_embd, xq) && mmq::ada_rows(gate_type, n_ff, n_embd, xq) &&
+           mmq::ada_rows(up_type, n_ff, n_embd, xq);
+}
+}  // namespace
+#endif
+
 void Prefill::Run::Chunk::Experts::Group::prepare_products() {
     if (use_mmq) {
         // the layer's activations as q8_1 rows in expert order, straight from `mixed`
+#if BASALT_ADA
+        if (!fp4_l && gu_token_rows(mmq_gt, mmq_ut, FF, N, m.Xq)) {   // one row a token (see gu_token_rows)
+            mmq::quantize(m.mixed32(T, m.cs), nullptr, m.Xq, mmq_gt, N, N, T, m.cs);
+        } else
+#endif
         if (!fp4_l) mmq::quantize(m.mixed32(T, m.cs), m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs);
         // each group's rows: absolute bounds (gate/up reads the layer's rows), relative ones (down
         // reads the group's own quantized H)
@@ -116,6 +135,12 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     gu.n = ngx; gu.xq = m.Xq; gu.bounds = m.bounds_dev + j0; gu.ids = m.ids_identity;
     gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = 2 * FF;
     if (in_place) gu.w_ptrs = ptrs;
+#if BASALT_ADA
+    if (gu_token_rows(mmq_gt, mmq_ut, FF, N, m.Xq)) {   // the tokens' rows (prepare_products quantized one a token)
+        gu.y_rows = m.src_dev;
+        gu.y_rows_total = T;
+    }
+#endif
     // gate rows and up rows of two types (or, in place, not adjacent in the blob): a product each, into the two halves of GU
     if (mmq_ut != mmq_gt || (in_place && f.up_off != mmq_gb)) {
         gu.w_rows = FF;
@@ -125,10 +150,21 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     }
     m.mmq_ctx->run(gu, m.cs);
     const bool scaled = lay.native && lay.fmt[(size_t) l].tail != 0;
+#if BASALT_ADA
+    // Ada port (WS-MOE): SwiGLU straight to q8_1, H not written (the same Hq bytes; mmq::swiglu_quantize)
+    if (!mmq::swiglu_quantize(m.GU + r0 * 2 * FF, m.Hq, mmq_dt, nr, FF, !lay.native, m.cs,
+                              scaled ? grp_scales(m.grp_d) : nullptr, m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1), ngx)) {
+        mmq::swiglu(m.GU + r0 * 2 * FF, m.H + r0 * FF, nr, FF, !lay.native, m.cs,
+                    scaled ? grp_scales(m.grp_d) : nullptr,
+                    m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1), ngx);
+        mmq::quantize(m.H + r0 * FF, nullptr, m.Hq, mmq_dt, FF, FF, nr, m.cs);
+    }
+#else
     mmq::swiglu(m.GU + r0 * 2 * FF, m.H + r0 * FF, nr, FF, !lay.native, m.cs,
                 scaled ? grp_scales(m.grp_d) : nullptr,
                 m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1), ngx);
     mmq::quantize(m.H + r0 * FF, nullptr, m.Hq, mmq_dt, FF, FF, nr, m.cs);
+#endif
     mmq::Product dn;
     dn.w = m.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = FF; dn.expert_bytes = mmq_db;
     dn.n = ngx; dn.xq = m.Hq; dn.bounds = m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1);

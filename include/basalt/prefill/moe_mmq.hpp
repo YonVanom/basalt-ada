@@ -164,6 +164,15 @@ struct SwigluForm {
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream,
             const float* tail = nullptr, const int32_t* bounds = nullptr, int n = 0, const SwigluForm& form = {});
 
+#if BASALT_CUDA_CC == 89
+/// Ada port (WS-MOE): swiglu() of `gu` (rows, n_ff, interleaved, tail, bounds, n as there; no softcaps, packed tails)
+/// straight to q8_1 for weights of `d_type`: the bytes quantize(h, nullptr, xq, d_type, n_ff, n_ff, rows, stream) writes
+/// for the h swiglu() would write, without writing h.  false (nothing launched) unless the sm_89 kernels are on
+/// (ada_kernels_on()) and d_type takes one scale per 32 values (NVFP4, IQ4, MXFP4, Q8_0, ...) and n_ff % 4 == 0.
+bool swiglu_quantize(const float* gu, void* xq, int d_type, int64_t rows, int64_t n_ff, bool interleaved, void* stream,
+                     const float* tail = nullptr, const int32_t* bounds = nullptr, int n = 0);
+#endif
+
 /// dst[i] = i for i < n (the identity row map MMQ's MoE mode writes through).
 void iota(int32_t* dst, int64_t n, void* stream);
 

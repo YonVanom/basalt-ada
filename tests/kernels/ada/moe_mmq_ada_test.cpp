@@ -183,8 +183,9 @@ struct Layer {
     int64_t rows;
     size_t gub, db;
     bool products_only = false;   // time the two products only (no SwiGLU, no H quantization)
-    // the gate/up activations quantized once a token and read through the routed rows' token table (Product::y_rows),
-    // as expert_mmq.cpp does on sm_89 with the sm_89 kernel on; otherwise quantized once a routed row
+    // expert_mmq.cpp's sm_89 path: the gate/up activations quantized once a token and read through the routed rows'
+    // token table (Product::y_rows), SwiGLU straight to q8_1 (mmq::swiglu_quantize); otherwise the activations
+    // quantized once a routed row, SwiGLU to H, H quantized
     bool token_rows = false;
     Dev xd, srcd, ident, bh, xq, gu, h, hq, dm, ptrs, sc, ggu, gd;
     Layer(const Route& r, const Blobs& b, mmq::Context& c, cudaStream_t st, const std::vector<float>& x)
@@ -234,7 +235,9 @@ struct Layer {
                 p.y_rows_total = R.T;
             }
             ctx.run(p, s);
-            if (!products_only) {
+            if (!products_only &&   // the sm_89 path: SwiGLU straight to q8_1
+                !(token_rows && mmq::swiglu_quantize(gu.as<float>() + r0 * 2 * FF, hq.p, GGML_TYPE_NVFP4, nr, FF, false, s,
+                                                     sc.as<float>(), rel, ngx))) {
                 mmq::swiglu(gu.as<float>() + r0 * 2 * FF, h.as<float>() + r0 * FF, nr, FF, false, s, sc.as<float>(), rel, ngx);
                 mmq::quantize(h.as<float>() + r0 * FF, nullptr, hq.p, GGML_TYPE_NVFP4, FF, FF, nr, s);
             }
@@ -269,6 +272,52 @@ size_t count_diff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) 
     size_t d = 0;
     for (size_t i = 0; i < a.size(); i += 4) d += std::memcmp(a.data() + i, b.data() + i, 4) != 0;
     return d;
+}
+
+// mmq::swiglu_quantize against mmq::swiglu + mmq::quantize: `rows` GU rows (gate then up, or interleaved), per-expert
+// tails over `n` experts or none, values normal, huge, tiny, zero, inf and NaN; every byte of the q8_1 rows
+void swiglu_case(int64_t rows, int64_t n_ff, bool interleaved, int n, bool adversarial, cudaStream_t s, std::mt19937& rng) {
+    std::vector<float> g((size_t) rows * 2 * n_ff);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+    for (float& v : g) {
+        v = nd(rng);
+        if (adversarial) {
+            const uint32_t c = rng() % 64;
+            if (c == 0) v = 0.0f;
+            else if (c == 1) v *= 1e6f;
+            else if (c == 2) v *= 1e-30f;
+            else if (c == 3) v = -v * 40.0f;
+            else if (c == 4 && rng() % 64 == 0) v = INFINITY;
+            else if (c == 5 && rng() % 64 == 0) v = NAN;
+        }
+    }
+    if (adversarial)
+        for (int64_t r = 0; r < rows; r += 7)   // whole zero rows
+            std::fill(g.begin() + r * 2 * n_ff, g.begin() + (r + 1) * 2 * n_ff, 0.0f);
+    std::vector<int32_t> bounds(1, 0);
+    for (int e = 0; e < n; ++e) bounds.push_back(e + 1 == n ? (int32_t) rows : std::min<int32_t>((int32_t) rows, bounds.back() + (int32_t) (rng() % (2 * rows / n + 1))));
+    std::vector<float> tails((size_t) std::max(n, 1) * 4);
+    std::uniform_real_distribution<float> ud(0.001f, 0.1f);
+    for (float& t : tails) t = ud(rng);
+    Dev gd(g.size() * 4), hd((size_t) rows * n_ff * 4), bd(bounds.size() * 4), td(tails.size() * 4);
+    Dev q0(mmq::q8_bytes(rows, n_ff)), q1(mmq::q8_bytes(rows, n_ff));
+    ck(cudaMemcpy(gd.p, g.data(), g.size() * 4, cudaMemcpyHostToDevice), "gu");
+    ck(cudaMemcpy(bd.p, bounds.data(), bounds.size() * 4, cudaMemcpyHostToDevice), "bounds");
+    ck(cudaMemcpy(td.p, tails.data(), tails.size() * 4, cudaMemcpyHostToDevice), "tails");
+    const float* tail = n > 0 ? td.as<float>() : nullptr;
+    ck(cudaMemsetAsync(q0.p, 0x5A, q0.n, s), "poison");
+    ck(cudaMemsetAsync(q1.p, 0x5A, q1.n, s), "poison");
+    mmq::swiglu(gd.as<float>(), hd.as<float>(), rows, n_ff, interleaved, s, tail, bd.as<int32_t>(), n);
+    mmq::quantize(hd.as<float>(), nullptr, q0.p, GGML_TYPE_NVFP4, n_ff, n_ff, rows, s);
+    mmq::ada_kernels(true);
+    const bool ran = mmq::swiglu_quantize(gd.as<float>(), q1.p, GGML_TYPE_NVFP4, rows, n_ff, interleaved, s, tail,
+                                          bd.as<int32_t>(), n);
+    ck(cudaStreamSynchronize(s), "swiglu");
+    const bool ok = ran && same("q8_1 rows", q0.host(), q1.host());
+    std::printf("  swiglu_quantize rows=%5lld n_ff=%4lld %s %2d experts%s: %s\n", (long long) rows, (long long) n_ff,
+                interleaved ? "interleaved" : "gate|up    ", n, adversarial ? ", adversarial" : "",
+                !ran ? "NOT RUN" : ok ? "bitwise equal" : "DIFFERENT");
+    if (!ok) ++g_fail;
 }
 
 // the layer three ways: old (mul_mat_q, activations quantized once a routed row), the sm_89 kernel on the same
@@ -494,6 +543,14 @@ int main(int argc, char** argv) {
     layer_case("adversarial w", 1000, 0.0, true, false, B, ctx, s, rng);
     layer_case("adversarial w, x", 3000, 0.8, true, true, B, ctx, s, rng);
     layer_case("adversarial w, x", 8192, 0.2, true, true, B, ctx, s, rng);
+    std::printf("swiglu cases\n");
+    swiglu_case(1, 512, false, 1, false, s, rng);
+    swiglu_case(777, 512, false, 16, false, s, rng);
+    swiglu_case(777, 512, false, 16, true, s, rng);
+    swiglu_case(5000, 512, false, 9, true, s, rng);
+    swiglu_case(300, 512, false, 0, true, s, rng);      // no tails
+    swiglu_case(300, 512, true, 5, true, s, rng);       // interleaved gate/up
+    swiglu_case(129, 136, false, 3, true, s, rng);      // a row shorter than its 512-value padding
     std::printf("product cases\n");
     auto want = [&](bool ran, bool expected) {
         if (ran != expected) { std::printf("    expected the %s kernel\n", expected ? "new" : "old"); ++g_fail; }
