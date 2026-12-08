@@ -301,6 +301,20 @@ int cpu_parity_all() {
         {"a row stride of 16-byte FP32 runs, K split", 1000, 512, {256, 128}, true, {"split"}, 4},
         {"a first row 8 bytes off 16, K split", 1000, 512, {256, 128}, true, {"split"}, 0, 8},
     };
+#if BASALT_ADA
+    // sm_89 (Ada port): its planner (ada_plan_of) has no persistent CTAs or stream-K and picks the tile by its own cost
+    // model, so the cases keep their shapes and store checks on whatever route they take; then every Ada route, found
+    // for this card: the 32-, 64- and 128-token tiles, and a K split in each token range
+    for (Case& c : cases) c.want.route = nullptr;
+    const struct {
+        const char* route;
+        int64_t K, rows;
+        bool ws;
+        int64_t lo, hi, step;
+    } found[] = {{"tiny", 2048, 2048, false, 9, 4096, 1},  {"small", 2048, 2048, false, 9, 4096, 1},
+                 {"mid", 2048, 2048, false, 9, 4096, 1},   {"split", 4096, 2048, true, 9, 33, 1},
+                 {"split", 4096, 2048, true, 33, 129, 1}, {"split", 4096, 256, true, 129, 4096, 1}};
+#else
     const struct {
         const char* route;
         int64_t K, rows;
@@ -308,6 +322,7 @@ int cpu_parity_all() {
         int64_t lo, hi, step;
     } found[] = {{"mid", 4096, 2048, false, 129, 4096, 1}, {"split", 4096, 2048, true, 129, 4096, 1},
                  {"stream-K", 2048, 2048, true, 129, 40000, 1}};
+#endif
     for (const auto& f : found) {
         const int64_t t = find_route(f.route, f.lo, f.hi, f.step, f.K, f.rows, f.ws ? ws_bytes : 0);
         if (t == 0) {

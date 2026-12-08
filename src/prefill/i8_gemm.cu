@@ -420,9 +420,8 @@ __global__ void __launch_bounds__(256) finish_kernel(const int* __restrict__ par
 // __syncthreads), zero-filled past the tokens and past a segment's rows as the TMA box's out-of-bounds fill is, and
 // runs gemm_kernel's consumer math on them: the same ldmatrix fragments and mma m16n8k32 s8 over the whole K, so the
 // same exact int32 sums, and the same epilogues (the scales read from global memory rather than from a shared copy:
-// the same values). The pieces are gemm_kernel's (a tile, a K split's share of it, a stream-K share, a persistent CTA's
-// tiles); the ring runs on across a CTA's pieces, so the next piece's first stages load under this one's last stages
-// and its epilogue. A ring stage holds BKA of a plan k tile's 128 columns.
+// the same values). A CTA runs one piece, gemm_kernel's: an output tile, or a K split's share of it (ada_plan_of takes
+// neither stream-K nor persistent CTAs). A ring stage holds BKA of a plan k tile's 128 columns.
 template <int BT_, int BR_, int WT_, int WR_, int ST_, int BKA_, int MINB_>
 struct ACfg {
     static constexpr int BT = BT_, BR = BR_, WT = WT_, WR = WR_, ST = ST_, BKA = BKA_, MINB = MINB_;
@@ -451,38 +450,23 @@ __device__ __forceinline__ void cp_async16(void* dst, const void* src, bool ok) 
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
 
-// a piece: segment, first row, first token, ring stages [kt0, kt0 + kn), its K split
+// the CTA's piece: segment, first weight row, first token, its K split's ring stages [kt0, kt0 + kn)
 struct APiece {
     int si, row0, tok0, kt0, kn, split;
 };
-// The next piece of a CTA's sequence (gemm_kernel's for_pieces, one at a time): `cur` is the next tile CTA index (tile
-// CTAs) or the next stream-K unit (skc); false past the last.
+// CTA b's tile and K split: gemm_kernel's piece_of (the raster of p.group token tiles, then the next row tile)
 template <class C>
-__device__ __forceinline__ bool a_next(const Args& p, bool skc, int u1, int& cur, APiece& pc) {
+__device__ __forceinline__ APiece a_piece(const Args& p, int b) {
     const int row_tiles = p.tiles / p.tok_tiles;
-    auto tile_piece = [&](int row_tile, int tok_tile, int kt0, int kn, int split) {
-        int si = 0;
-        for (int i = 1; i < p.nseg; ++i)
-            if (row_tile >= p.seg[i].tile0) si = i;
-        pc = APiece{si, (row_tile - p.seg[si].tile0) * C::BR, tok_tile * C::BT, kt0 * C::SUB, kn * C::SUB, split};
-    };
-    if (!skc) {
-        const int all = p.tiles * p.splits;
-        if (cur >= all) return false;
-        const int b = cur;
-        cur = p.persist ? cur + (int) gridDim.x : all;
-        const int split = b / p.tiles, tile = b - split * p.tiles;
-        const int first = tile / (p.group * row_tiles) * p.group;
-        const int gsz = min(p.group, p.tok_tiles - first), in = tile - first * row_tiles;
-        const int kps = p.k_tiles / p.splits;
-        tile_piece(in / gsz, first + in % gsz, split * kps, kps, split);
-        return true;
-    }
-    if (cur >= u1) return false;
-    const int t = cur / p.k_tiles, k0 = cur - t * p.k_tiles, kn = min(p.k_tiles - k0, u1 - cur);
-    tile_piece(t % row_tiles, p.sk_tok0 + t / row_tiles, k0, kn, 0);
-    cur += kn;
-    return true;
+    const int split = b / p.tiles, tile = b - split * p.tiles;
+    const int first = tile / (p.group * row_tiles) * p.group;
+    const int gsz = min(p.group, p.tok_tiles - first), in = tile - first * row_tiles;
+    const int row_tile = in / gsz, tok_tile = first + in % gsz;
+    int si = 0;
+    for (int i = 1; i < p.nseg; ++i)
+        if (row_tile >= p.seg[i].tile0) si = i;
+    const int kn = p.k_tiles / p.splits * C::SUB;
+    return APiece{si, (row_tile - p.seg[si].tile0) * C::BR, tok_tile * C::BT, split * kn, kn, split};
 }
 
 template <class C>
@@ -490,88 +474,72 @@ __global__ void __launch_bounds__(C::NT, C::MINB) ada_gemm_kernel(const __grid_c
 #if BASALT_ADA_DEVICE
     extern __shared__ __align__(128) unsigned char raw[];
     const int64_t K = (int64_t) p.k_tiles * BK;
+    const APiece pc = a_piece<C>(p, (int) blockIdx.x);
+    const Seg sg = p.seg[pc.si];
     const int8_t* A = reinterpret_cast<const int8_t*>(p.tm[0].w[0]);
-    const bool skc = !p.persist && (int) blockIdx.x >= p.tiles * p.splits;
-    int u0 = (int) blockIdx.x, u1 = 0;
-    if (skc) {
-        const int j = (int) blockIdx.x - p.tiles * p.splits;
-        u0 = (int) ((int64_t) p.sk_units * j / p.sk_ctas);
-        u1 = (int) ((int64_t) p.sk_units * (j + 1) / p.sk_ctas);
-    }
+    const int8_t* W = reinterpret_cast<const int8_t*>(p.tm[1 + pc.si].w[0]);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wtk = warp / C::WR, wrw = warp % C::WR;
-    // the loader: its own cursor over the same pieces, ST - 1 stages ahead of the math
-    int lcur = u0, lkt = 0, nl = 0;
-    APiece lpc{};
-    bool lvalid = a_next<C>(p, skc, u1, lcur, lpc);
-    auto issue = [&]() {
-        if (lvalid) {
-            unsigned char* st = raw + (nl % C::ST) * C::STAGE;
-            const int64_t kb = (int64_t) (lpc.kt0 + lkt) * C::BKA;
-            const int8_t* W = reinterpret_cast<const int8_t*>(p.tm[1 + lpc.si].w[0]);
-            const int wrows = p.seg[lpc.si].rows;
+    // stage kt of the piece into ring slot kt % ST (past the last stage an empty group, so the waits count alike)
+    auto issue = [&](int kt) {
+        if (kt < pc.kn) {
+            unsigned char* st = raw + (kt % C::ST) * C::STAGE;
+            const int64_t kb = (int64_t) (pc.kt0 + kt) * C::BKA;
 #pragma unroll
             for (int j = 0; j < C::LOADS; ++j) {
                 const int i = tid + j * C::NT, row = i / C::CH, ch = i - row * C::CH;
                 if (row < C::BT) {   // uniform over j's whole block: BT * CH is a multiple of NT
-                    const int tk = lpc.tok0 + row;
+                    const int tk = pc.tok0 + row;
                     const bool ok = tk < p.ntok;
-                    cp_async16(st +asw<C::BKA>(row, ch * 16), A + (ok ? (int64_t) tk * K + kb + ch * 16 : 0), ok);
+                    cp_async16(st + asw<C::BKA>(row, ch * 16), A + (ok ? (int64_t) tk * K + kb + ch * 16 : 0), ok);
                 } else {
-                    const int r = row - C::BT, wr = lpc.row0 + r;
-                    const bool ok = wr < wrows;
+                    const int r = row - C::BT, wr = pc.row0 + r;
+                    const bool ok = wr < sg.rows;
                     cp_async16(st + C::BT * C::BKA + asw<C::BKA>(r, ch * 16), W + (ok ? (int64_t) wr * K + kb + ch * 16 : 0), ok);
                 }
             }
-            if (++lkt == lpc.kn) {
-                lkt = 0;
-                lvalid = a_next<C>(p, skc, u1, lcur, lpc);
-            }
         }
         cp_commit();
-        ++nl;
     };
 #pragma unroll
-    for (int s = 0; s < C::ST - 1; ++s) issue();
+    for (int s = 0; s < C::ST - 1; ++s) issue(s);
     const int am = lane >> 3, a_row = (lane & 7) + ((am & 1) << 3), a_col = (am >> 1) * 16;
     const int b_row = (lane & 7) + ((lane >> 4) << 3), b_col = ((lane >> 3) & 1) * 16;
-    int ccur = u0, n = 0;
-    APiece pc{};
-    while (a_next<C>(p, skc, u1, ccur, pc)) {
-        int acc[C::MT][C::MR][4] = {};
-        for (int kt = 0; kt < pc.kn; ++kt, ++n) {
-            cp_wait<C::ST - 2>();   // this thread's copies of stage n landed
-            __syncthreads();        // every thread's; and every warp is past stage n - 1, whose slot the issue refills
-            issue();
-            const unsigned char* as = raw + (n % C::ST) * C::STAGE;
-            const unsigned char* ws = as + C::BT * C::BKA;
-            unsigned af[2][C::MT][4], bf[2][C::MR][2];
-            auto load = [&](int ks, unsigned (&a)[C::MT][4], unsigned (&b)[C::MR][2]) {
+    int acc[C::MT][C::MR][4] = {};
+    for (int kt = 0; kt < pc.kn; ++kt) {
+        cp_wait<C::ST - 2>();   // this thread's copies of stage kt landed
+        __syncthreads();        // every thread's; and every warp is past stage kt - 1, whose slot the issue refills
+        issue(kt + C::ST - 1);
+        const unsigned char* as = raw + (kt % C::ST) * C::STAGE;
+        const unsigned char* ws = as + C::BT * C::BKA;
+        unsigned af[2][C::MT][4], bf[2][C::MR][2];
+        auto load = [&](int ks, unsigned (&a)[C::MT][4], unsigned (&b)[C::MR][2]) {
 #pragma unroll
-                for (int mt = 0; mt < C::MT; ++mt)
-                    ldsm4(a[mt][0], a[mt][1], a[mt][2], a[mt][3], su(as + asw<C::BKA>(wtk * C::WTOK + mt * 16 + a_row, ks * 32 + a_col)));
+            for (int mt = 0; mt < C::MT; ++mt)
+                ldsm4(a[mt][0], a[mt][1], a[mt][2], a[mt][3], su(as + asw<C::BKA>(wtk * C::WTOK + mt * 16 + a_row, ks * 32 + a_col)));
 #pragma unroll
-                for (int mr = 0; mr < C::MR; mr += 2)
-                    ldsm4(b[mr][0], b[mr][1], b[mr + 1][0], b[mr + 1][1],
-                          su(ws + asw<C::BKA>(wrw * C::WROW + mr * 8 + b_row, ks * 32 + b_col)));
-            };
-            load(0, af[0], bf[0]);
+            for (int mr = 0; mr < C::MR; mr += 2)
+                ldsm4(b[mr][0], b[mr][1], b[mr + 1][0], b[mr + 1][1],
+                      su(ws + asw<C::BKA>(wrw * C::WROW + mr * 8 + b_row, ks * 32 + b_col)));
+        };
+        load(0, af[0], bf[0]);
 #pragma unroll
-            for (int ks = 0; ks < C::BKA / 32; ++ks) {
-                const int slot = ks & 1;
-                if (ks + 1 < C::BKA / 32) load(ks + 1, af[slot ^ 1], bf[slot ^ 1]);
+        for (int ks = 0; ks < C::BKA / 32; ++ks) {
+            const int slot = ks & 1;
+            if (ks + 1 < C::BKA / 32) load(ks + 1, af[slot ^ 1], bf[slot ^ 1]);
 #pragma unroll
-                for (int mt = 0; mt < C::MT; ++mt)
+            for (int mt = 0; mt < C::MT; ++mt)
 #pragma unroll
-                    for (int mr = 0; mr < C::MR; ++mr)
-                        mma_s8(acc[mt][mr], af[slot][mt][0], af[slot][mt][1], af[slot][mt][2], af[slot][mt][3], bf[slot][mr][0],
-                               bf[slot][mr][1]);
-            }
+                for (int mr = 0; mr < C::MR; ++mr)
+                    mma_s8(acc[mt][mr], af[slot][mt][0], af[slot][mt][1], af[slot][mt][2], af[slot][mt][3], bf[slot][mr][0],
+                           bf[slot][mr][1]);
         }
+    }
+    cp_wait<0>();
+    {
         // gemm_kernel's epilogue, the scales read from global memory
-        const Seg sg = p.seg[pc.si];
         const int g = lane >> 2, q = lane & 3, c2 = 2 * q;
         const bool bf = p.epi == (int) Epilogue::StoreBF16;
-        const bool scaled = !skc && p.part == nullptr;
+        const bool scaled = p.part == nullptr;
         const bool wide = scaled && sg.wide;
         const int rw = pc.row0 + wrw * C::WROW;
         float2 swv[C::MR];   // the row scales of this lane's column pairs (0 past the segment's rows)
@@ -580,81 +548,89 @@ __global__ void __launch_bounds__(C::NT, C::MINB) ada_gemm_kernel(const __grid_c
             const int r = rw + mr * 8 + c2;
             swv[mr] = scaled && r < sg.rows ? make_float2(__ldg(sg.scale + r), __ldg(sg.scale + r + 1)) : make_float2(0.0f, 0.0f);
         }
+        // One branch a store form, each with fully unrolled loops and no early exit before a shuffle, so the
+        // accumulators stay in registers (indexed by constants) through the main loop.
+        if (wide && bf) {   // 16-byte runs of 8 BF16 columns: the quad transposes its pairs
 #pragma unroll
-        for (int mt = 0; mt < C::MT; ++mt)
+            for (int mt = 0; mt < C::MT; ++mt)
 #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int tk = pc.tok0 + wtk * C::WTOK + mt * 16 + g + h * 8;
-                if (wide) {
-                    const float sa = tk < p.ntok ? __ldg(p.a_scale + tk) : 0.0f;
-                    float2 v[C::MR];
+                for (int h = 0; h < 2; ++h) {
+                    const int tk = pc.tok0 + wtk * C::WTOK + mt * 16 + g + h * 8;
+                    const bool tok_ok = tk < p.ntok;
+                    const float sa = tok_ok ? __ldg(p.a_scale + tk) : 0.0f;
 #pragma unroll
-                    for (int mr = 0; mr < C::MR; ++mr)
-                        v[mr] = make_float2(i8_value(acc[mt][mr][2 * h], sa, swv[mr].x), i8_value(acc[mt][mr][2 * h + 1], sa, swv[mr].y));
-                    if (bf) {
+                    for (int j = 0; j < C::MR; j += 4) {
+                        unsigned w[4];
 #pragma unroll
-                        for (int j = 0; j < C::MR; j += 4) {
-                            unsigned w[4];
-#pragma unroll
-                            for (int i = 0; i < 4; ++i) {
-                                const __nv_bfloat162 b = __floats2bfloat162_rn(v[j + i].x, v[j + i].y);
-                                w[i] = *reinterpret_cast<const unsigned*>(&b);
-                            }
-                            quad_transpose(w, q);
-                            const int r = rw + (j + q) * 8;
-                            if (tk >= p.ntok || r >= sg.rows) continue;
+                        for (int i = 0; i < 4; ++i) {
+                            const __nv_bfloat162 b = __floats2bfloat162_rn(i8_value(acc[mt][j + i][2 * h], sa, swv[j + i].x),
+                                                                           i8_value(acc[mt][j + i][2 * h + 1], sa, swv[j + i].y));
+                            w[i] = *reinterpret_cast<const unsigned*>(&b);
+                        }
+                        quad_transpose(w, q);
+                        const int r = rw + (j + q) * 8;
+                        if (tok_ok && r < sg.rows)
                             *reinterpret_cast<uint4*>(static_cast<__nv_bfloat16*>(sg.dst) + (int64_t) tk * sg.ld + r) =
                                 make_uint4(w[0], w[1], w[2], w[3]);
-                        }
-                    } else {
-#pragma unroll
-                        for (int j = 0; j < C::MR; j += 2) {
-                            const bool odd = (q & 1) != 0;
-                            const float2 v0 = v[j], v1 = v[j + 1], send = odd ? v0 : v1;
-                            const float2 got =
-                                make_float2(__shfl_xor_sync(0xffffffffu, send.x, 1), __shfl_xor_sync(0xffffffffu, send.y, 1));
-                            const float4 o = odd ? make_float4(got.x, got.y, v1.x, v1.y) : make_float4(v0.x, v0.y, got.x, got.y);
-                            const int r = rw + (j + odd) * 8 + 4 * (q >> 1);
-                            if (tk >= p.ntok || r >= sg.rows) continue;
-                            *reinterpret_cast<float4*>(static_cast<float*>(sg.dst) + (int64_t) tk * sg.ld + r) = o;
-                        }
                     }
-                    continue;
                 }
-                if (tk >= p.ntok) continue;
-                if (skc) {   // the share's exact sums, added in any order (int32): finish_kernel stores the total
-                    int* prow = p.sk + (int64_t) (tk - p.sk_tok0 * C::BT) * sg.rows;
+        } else if (wide) {   // 16-byte runs of 4 FP32 columns: lane pairs swap halves
 #pragma unroll
-                    for (int mr = 0; mr < C::MR; ++mr) {
-                        const int r = rw + mr * 8 + c2;
-                        if (r < sg.rows) {
-                            atomicAdd(prow + r, acc[mt][mr][2 * h]);
-                            atomicAdd(prow + r + 1, acc[mt][mr][2 * h + 1]);
-                        }
+            for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int tk = pc.tok0 + wtk * C::WTOK + mt * 16 + g + h * 8;
+                    const bool tok_ok = tk < p.ntok;
+                    const float sa = tok_ok ? __ldg(p.a_scale + tk) : 0.0f;
+#pragma unroll
+                    for (int j = 0; j < C::MR; j += 2) {
+                        const bool odd = (q & 1) != 0;
+                        const float2 v0 = make_float2(i8_value(acc[mt][j][2 * h], sa, swv[j].x),
+                                                      i8_value(acc[mt][j][2 * h + 1], sa, swv[j].y));
+                        const float2 v1 = make_float2(i8_value(acc[mt][j + 1][2 * h], sa, swv[j + 1].x),
+                                                      i8_value(acc[mt][j + 1][2 * h + 1], sa, swv[j + 1].y));
+                        const float2 send = odd ? v0 : v1;
+                        const float2 got =
+                            make_float2(__shfl_xor_sync(0xffffffffu, send.x, 1), __shfl_xor_sync(0xffffffffu, send.y, 1));
+                        const float4 o = odd ? make_float4(got.x, got.y, v1.x, v1.y) : make_float4(v0.x, v0.y, got.x, got.y);
+                        const int r = rw + (j + odd) * 8 + 4 * (q >> 1);
+                        if (tok_ok && r < sg.rows) *reinterpret_cast<float4*>(static_cast<float*>(sg.dst) + (int64_t) tk * sg.ld + r) = o;
                     }
-                    continue;
                 }
-                if (p.part != nullptr) {   // the split's exact sums; finish_kernel adds the splits and scales them
+        } else if (p.part != nullptr) {   // the split's exact sums; finish_kernel adds the splits and scales them
+#pragma unroll
+            for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int tk = pc.tok0 + wtk * C::WTOK + mt * 16 + g + h * 8;
                     int* prow = p.part + ((int64_t) pc.split * p.ntok + tk) * p.part_ld + sg.part_off;
 #pragma unroll
                     for (int mr = 0; mr < C::MR; ++mr) {
                         const int r = rw + mr * 8 + c2;
-                        if (r < sg.rows) *reinterpret_cast<int2*>(prow + r) = make_int2(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
+                        if (tk < p.ntok && r < sg.rows)
+                            *reinterpret_cast<int2*>(prow + r) = make_int2(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
                     }
-                    continue;
                 }
-                const float sa = __ldg(p.a_scale + tk);
+        } else {   // pairs of columns: Store, Add, or a BF16 output whose runs are off 16 bytes
 #pragma unroll
-                for (int mr = 0; mr < C::MR; ++mr) {
-                    const int r = rw + mr * 8 + c2;
-                    if (r >= sg.rows) continue;   // the segment's last tile past its rows
-                    i8_store2(sg.dst, sg.ld, tk, r,
-                              make_float2(i8_value(acc[mt][mr][2 * h], sa, swv[mr].x), i8_value(acc[mt][mr][2 * h + 1], sa, swv[mr].y)),
-                              p.epi);
+            for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int tk = pc.tok0 + wtk * C::WTOK + mt * 16 + g + h * 8;
+                    const bool tok_ok = tk < p.ntok;
+                    const float sa = tok_ok ? __ldg(p.a_scale + tk) : 0.0f;
+#pragma unroll
+                    for (int mr = 0; mr < C::MR; ++mr) {
+                        const int r = rw + mr * 8 + c2;
+                        if (tok_ok && r < sg.rows)   // the segment's last tile past its rows
+                            i8_store2(sg.dst, sg.ld, tk, r,
+                                      make_float2(i8_value(acc[mt][mr][2 * h], sa, swv[mr].x),
+                                                  i8_value(acc[mt][mr][2 * h + 1], sa, swv[mr].y)),
+                                      p.epi);
+                    }
                 }
-            }
+        }
     }
-    cp_wait<0>();
 #endif
 }
 #endif  // BASALT_ADA
@@ -908,17 +884,18 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
 }
 
 #if BASALT_ADA
-// The Ada tiles: the plan's BT x BR (plan_of picks them by these sizes), ring stages of BKA columns.
-using AdaBig = ACfg<128, 256, 2, 4, 4, 64, 1>;
-using AdaMid = ACfg<128, 128, 2, 4, 4, 64, 1>;
+// The Ada tiles, all 128 weight rows wide (ada_plan_of picks one by its token count BT), tuned on an RTX 4090: 128
+// tokens by four warps of 64 x 64 and 64 tokens by eight warps of 32 x 32, two CTAs an SM; 32 tokens by four warps of
+// 32 x 32, three CTAs an SM; rings of 64-column stages (the 128-column stages of one CTA an SM measured slower).
+using AdaMid = ACfg<128, 128, 2, 2, 3, 64, 2>;
 using AdaSmall = ACfg<64, 128, 2, 4, 4, 64, 2>;
-using AdaTiny = ACfg<32, 128, 1, 4, 4, 64, 2>;
-static_assert(AdaBig::BT == Big::BT && AdaBig::BR == Big::BR && AdaMid::BT == Mid::BT && AdaMid::BR == Mid::BR &&
-              AdaSmall::BT == Small::BT && AdaSmall::BR == Small::BR && AdaTiny::BT == Tiny::BT && AdaTiny::BR == Tiny::BR);
-// launch() for ada_gemm_kernel: the same arguments, the matrices' base pointers in the descriptors' first words
+using AdaTiny = ACfg<32, 128, 1, 4, 3, 64, 3>;
+static_assert(AdaMid::BR == 128 && AdaSmall::BR == 128 && AdaTiny::BR == 128, "ada_plan_of counts 128-row tiles");
+// launch() for ada_gemm_kernel: a CTA a tile and K split (the splits' int32 sums in `part`, then finish_kernel), the
+// matrices' base pointers in the descriptors' first words
 template <class C>
 void ada_launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi,
-                cudaStream_t stream, int splits = 1, int* part = nullptr, StreamK sk = {}, bool persist = false) {
+                cudaStream_t stream, int splits, int* part) {
     static std::atomic<bool> raised[64];
     int dev = 0;
     cudaGetDevice(&dev);
@@ -948,34 +925,15 @@ void ada_launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, i
     p.a_scale = plane_scales(const_cast<void*>(act), tokens, w_cols);
     p.nseg = nseg;
     p.ntok = (int) tokens;
-    const int tok_all = (int) ((tokens + C::BT - 1) / C::BT);
-    p.tok_tiles = sk.ctas > 0 ? sk.tok0 : tok_all;
+    p.tok_tiles = (int) ((tokens + C::BT - 1) / C::BT);
     p.group = raster_group(p.tok_tiles);
     p.k_tiles = (int) (w_cols / BK);
     p.epi = (int) epi;
     p.tiles = tiles * p.tok_tiles;
     p.splits = splits;
     p.part = splits > 1 ? part : nullptr;
-    if (sk.ctas > 0) {
-        p.sk = sk.sums;
-        p.sk_tok0 = sk.tok0;
-        p.sk_ctas = sk.ctas;
-        p.sk_units = tiles * (tok_all - sk.tok0) * p.k_tiles;
-        cudaMemsetAsync(sk.sums, 0, (size_t) (tokens - (int64_t) sk.tok0 * C::BT) * (size_t) seg[0].rows * 4, stream);
-    }
-    p.persist = persist;
-    const int64_t grid =
-        persist ? std::min<int64_t>(p.tiles, (int64_t) sm_count() * C::MINB) : (int64_t) p.tiles * splits + sk.ctas;
-    ada_gemm_kernel<C><<<(unsigned) grid, C::NT, C::SMEM, stream>>>(p);
+    ada_gemm_kernel<C><<<(unsigned) ((int64_t) p.tiles * splits), C::NT, C::SMEM, stream>>>(p);
     ck("gemm");
-    if (sk.ctas > 0) {
-        const int64_t t0 = (int64_t) sk.tok0 * C::BT, nt = tokens - t0, n = nt * (seg[0].rows / 2);
-        void* dst = epi == Epilogue::StoreBF16 ? (void*) (static_cast<__nv_bfloat16*>(seg[0].dst) + t0 * seg[0].ld_dst)
-                                               : (void*) (static_cast<float*>(seg[0].dst) + t0 * seg[0].ld_dst);
-        finish_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(sk.sums, seg[0].rows, 1, (int) nt, (int) seg[0].rows,
-                                                                       p.a_scale + t0, p.seg[0].scale, dst, seg[0].ld_dst, (int) epi);
-        ck("finish");
-    }
     for (int i = 0; splits > 1 && i < nseg; ++i) {
         const int64_t n = tokens * (seg[i].rows / 2);
         finish_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(part + p.seg[i].part_off, p.part_ld, splits, (int) tokens,
@@ -1082,6 +1040,49 @@ Plan plan_of(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64
     // a short K (a few stages a tile) over many waves: persistent CTAs, each tile's stores under the next tile's loads
     return {Big::BT, Big::BR, 1, {}, t_big > sms};
 }
+#if BASALT_ADA
+// gemm_segmented's schedule on sm_89: the Ada tile (32, 64 or 128 tokens by 128 rows) and K split with the least
+// estimated time, from a cost model fitted on an RTX 4090 (us; a k tile is 128 columns): a CTA alone on its SM takes
+// a1 a k tile plus b1 (the launch included); past one CTA an SM, every `slots` CTAs an SM make a wave of a a k tile plus
+// b, plus the launch; a K split adds the pass that adds its int32 sums (their bytes written and read: ~4 TB/s while
+// they stay in the 72 MB L2, ~0.9 TB/s past it, plus a launch). No stream-K or persistent CTAs: the ring already runs on across a CTA's pieces, and neither paid on
+// the 4090. The bits are the same on every route (exact int32 sums).
+Plan ada_plan_of(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64_t rows, size_t ws_bytes) {
+    struct Cost {
+        int bt, slots;
+        double a, b, a1, b1;
+    };
+    static constexpr Cost costs[] = {{AdaMid::BT, AdaMid::MINB, 1.87, 5.5, 1.54, 4.2},
+                                     {AdaSmall::BT, AdaSmall::MINB, 1.28, 2.4, 0.86, 3.6},
+                                     {AdaTiny::BT, AdaTiny::MINB, 1.57, 1.8, 0.73, 3.7}};
+    const int64_t sms = sm_count(), k_tiles = w_cols / BK;
+    int64_t row_tiles = 0;
+    for (int i = 0; i < nseg; ++i) row_tiles += (seg[i].rows + 127) / 128;
+    Plan best_plan;
+    double best = 1e30;
+    for (const Cost& c : costs) {
+        const int64_t tiles = row_tiles * ((tokens + c.bt - 1) / c.bt);
+        for (int s = 1; s <= 16; s *= 2) {
+            if (k_tiles % s != 0) break;
+            if (s > 1 && (ws_bytes == 0 || (size_t) s * (size_t) tokens * (size_t) rows * 4 > ws_bytes)) break;
+            const int64_t ctas = tiles * s;
+            const double kn = (double) (k_tiles / s);
+            double t = ctas <= sms ? kn * c.a1 + c.b1
+                                   : (double) ((ctas + sms * c.slots - 1) / (sms * c.slots)) * (kn * c.a + c.b) + 3.0;
+            if (s > 1) {   // the sums written and read: from L2 while they fit in about half of it
+                const double bytes = 8.0 * (double) s * (double) tokens * (double) rows;
+                t += 2.5 + bytes / (bytes <= 64e6 ? 4.0e6 : 0.9e6);
+            }
+            if (s > 1) t *= 1.05;   // a split must win by more than the model's error
+            if (t < best) {
+                best = t;
+                best_plan = Plan{c.bt, 128, s};
+            }
+        }
+    }
+    return best_plan;
+}
+#endif
 }  // namespace
 
 Route route(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, Epilogue epi, size_t ws_bytes) {
@@ -1089,7 +1090,11 @@ Route route(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, Epilog
     if (tokens <= kGemvMaxT) return r;
     int64_t rows = 0;
     check(seg, nseg, w_cols, tokens, rows);
+#if BASALT_ADA
+    const Plan pl = ada_plan_of(seg, nseg, w_cols, tokens, rows, ws_bytes);
+#else
     const Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, ws_bytes);
+#endif
     r.bt = pl.bt;
     r.br = pl.br;
     r.splits = pl.splits;
@@ -1112,17 +1117,16 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     check(seg, nseg, w_cols, tokens, rows);
     const cudaStream_t st = (cudaStream_t) stream;
     int* part = static_cast<int*>(ws);
-    Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, part != nullptr ? ws_bytes : 0);
 #if BASALT_ADA
-    if (pl.sk.ctas > 0) {
-        pl.sk.sums = part;
-        return ada_launch<AdaBig>(seg, nseg, w_cols, act, tokens, epi, st, 1, nullptr, pl.sk);
+    {
+        const Plan ap = ada_plan_of(seg, nseg, w_cols, tokens, rows, part != nullptr ? ws_bytes : 0);
+        int* ap_part = ap.splits > 1 ? part : nullptr;
+        if (ap.bt == AdaTiny::BT) return ada_launch<AdaTiny>(seg, nseg, w_cols, act, tokens, epi, st, ap.splits, ap_part);
+        if (ap.bt == AdaSmall::BT) return ada_launch<AdaSmall>(seg, nseg, w_cols, act, tokens, epi, st, ap.splits, ap_part);
+        return ada_launch<AdaMid>(seg, nseg, w_cols, act, tokens, epi, st, ap.splits, ap_part);
     }
-    if (pl.bt == Tiny::BT) return ada_launch<AdaTiny>(seg, nseg, w_cols, act, tokens, epi, st, pl.splits, part);
-    if (pl.bt == Small::BT) return ada_launch<AdaSmall>(seg, nseg, w_cols, act, tokens, epi, st, pl.splits, part);
-    if (pl.bt == Mid::BT && pl.br == Mid::BR) return ada_launch<AdaMid>(seg, nseg, w_cols, act, tokens, epi, st);
-    return ada_launch<AdaBig>(seg, nseg, w_cols, act, tokens, epi, st, pl.splits, part, {}, pl.persist);
 #endif
+    Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, part != nullptr ? ws_bytes : 0);
     if (pl.sk.ctas > 0) {
         pl.sk.sums = part;
         return launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, 1, nullptr, pl.sk);
