@@ -260,7 +260,9 @@ int main() {
         return 77;
     }
     cudaStream_t s;
-    CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    // a blocking stream: the test's plain cudaMemcpy / cudaMemset run on the legacy default stream, and only a blocking
+    // stream is ordered with it (with a non-blocking one the poison fills and state copies raced the kernels)
+    CK(cudaStreamCreate(&s));
     int fails = 0;
     for (const Geo& g : {Geo{"A3B  ", 2048, 16, 32}, Geo{"Flash", 2560, 16, 48}}) fails += run_geo(g, s);
     std::printf("gdn_window_steps_test: %s\n", fails ? "FAIL" : "PASS (window rows and steps bitwise)");
