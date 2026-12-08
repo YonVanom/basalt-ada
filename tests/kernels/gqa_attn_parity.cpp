@@ -6,6 +6,7 @@
 // 8-warp launches; writes to and reads from int8 and NVFP4 caches); a decode row's output is bitwise the same
 // whatever the window width or the row's place in it; the prompt kernel's rows agree with decode's within fp16 rounding.
 // Exit 77 without a GPU.  Prints one line per check and a microbench line for the decode and prompt kernels.
+#include "basalt/core/cuda_cc.hpp"   // BASALT_ADA: the frozen hashes are sm_120's
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
@@ -1143,7 +1144,15 @@ int main(int argc, char** argv) {
         bool frozen_ok = hash_dev == frozen[3];
         for (int i = 0; i < 4; ++i) frozen_ok = frozen_ok && hash[i] == frozen[i];
         std::printf("decode kernel bits against the frozen hashes: %s\n", frozen_ok ? "identical" : "DIFFERENT");
+#if BASALT_ADA
+        // the frozen hashes are the Blackwell (sm_120) kernel's bits; the sm_89 build compiles other code for the same
+        // function, so they are printed, not gated. What still gates: the device-table path is bitwise the host-table one.
+        std::printf("  (sm_89: the frozen hashes are sm_120's; not gated) device-table path vs host-table path: %s\n",
+                    hash_dev == hash[3] ? "bitwise equal" : "DIFFERENT");
+        if (hash_dev != hash[3]) ++fails;
+#else
         if (!frozen_ok) ++fails;
+#endif
     }
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;

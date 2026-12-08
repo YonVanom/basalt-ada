@@ -18,6 +18,7 @@
 // --bench: the full-attention layer's call (a window of 1..32 rows over every cell) at 4K..160K cells, fp16 and int8, us per
 // call and the K/V bytes read once per call over that time, the sliding layer's call, and DFlash 2's window call plain
 // and wide, with its ring in L2 and out of it.  Exit 77 without a GPU.
+#include "basalt/core/cuda_cc.hpp"   // BASALT_ADA: the frozen hash is sm_120's
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 
@@ -228,7 +229,13 @@ int main(int argc, char** argv) {
     if (place_diff || !placed) ++fails;
     const unsigned long long frozen = 0x966f4088b1f5f753ull;   // the one-tile kernel's
     std::printf("gqa_window_attn hash: %016llx (bits against the frozen hash: %s)\n", hash, hash == frozen ? "identical" : "DIFFERENT");
+#if BASALT_ADA
+    // the frozen hash is the Blackwell (sm_120) kernel's bits; the sm_89 build compiles other code for the same function,
+    // so it is printed, not gated (the reference and bitwise width / place checks above still gate)
+    std::printf("  (sm_89: the frozen hash is sm_120's; not gated)\n");
+#else
     if (hash != frozen) ++fails;
+#endif
     // one launch of 64 segments of 5 rows (a batched drafter's blocks at 64 slots, past the 32 segments and 64 rows a
     // launch once took) against each segment alone, bitwise; half in the ring, half in the full cache's windows
     {
