@@ -19,6 +19,7 @@
 // --bench: the reference and the three modes timed as CUDA graphs over enough layers' distinct weights that the L2
 // holds none of them, per stage and whole, in microseconds per layer and GB/s over the bytes each must move.
 #include "basalt/kernels/gdn_window.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -39,7 +40,11 @@ using namespace basalt::kernels;
 
 namespace {
 
+#if defined(DEC_GDN_PARITY_A3B)   // Ada port: the Qwen4-35B-A3B geometry (dec_gdn_parity_a3b)
+constexpr int N = 2048, HK = 16, HV = 32, S = 128, C = 2 * HK * S + HV * S, ZV = HV * S;
+#else
 constexpr int N = 2560, HK = 16, HV = 48, S = 128, C = 2 * HK * S + HV * S, ZV = HV * S;
+#endif
 constexpr float EPS = 1e-6f;
 
 #define CK(x)                                                                                    \
@@ -1002,7 +1007,11 @@ int main(int argc, char** argv) {
     int dev = 0;
     cudaDeviceProp p{};
     CK(cudaGetDeviceProperties(&p, dev));
+#if BASALT_ADA   // the sm_89 build: dec_gdn_rec / dec_gdn_rec_seg run without clusters (one block per head)
+    if (p.major != 8 || p.minor != 9) { std::printf("dec_gdn_parity: needs an sm_89 GPU (compute capability %d.%d)\n", p.major, p.minor); return 77; }
+#else
     if (p.major < 9) { std::printf("dec_gdn_parity: needs thread-block clusters (compute capability %d.%d)\n", p.major, p.minor); return 77; }
+#endif
     std::printf("%s: %d SMs, L2 %d MB, smem/block opt-in %zu KB\n", p.name, p.multiProcessorCount, p.l2CacheSize >> 20,
                 p.sharedMemPerBlockOptin >> 10);
     cudaStream_t s;

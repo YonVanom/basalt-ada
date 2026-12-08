@@ -4,6 +4,14 @@
 // norm in place (a.o == a.y), and tree segments (a parent per row).  dec_gdn_rec_seg is itself bitwise to dec_gdn_rec per segment (dec_gdn_parity).
 // Exit 77 without a GPU.
 #include "basalt/kernels/gdn_window.hpp"
+#include "basalt/core/cuda_cc.hpp"
+#if BASALT_ADA   // the sm_89 reference: the per-stage verify kernels (no clusters) and a CPU reference
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+
+#include <algorithm>
+#include <cmath>
+#endif
 
 #include <cuda_runtime.h>
 
@@ -62,6 +70,160 @@ bool same(const char* what, const void* a, const void* b, size_t bytes) {
 struct Geo {
     int n_embd, h_k, h_v;
 };
+
+#if BASALT_ADA
+// Ada port: dec_gdn_rec_seg is itself the sm_89 block-per-head body there, so the split path is also checked against
+// references that share no code with it.  Per segment: the gates against gdn_ab_multi and the raw qkv channels against
+// the input, bitwise; a chain of up to kVerifySegMaxT rows against gdn_conv_l2_multi + gdn_step_norm_multi +
+// native_quantize_q8_1 (the verify window's per-stage kernels), bitwise in h, y, y16 and the q8_1 rows; a longer chain
+// or a tree against a double-precision CPU reference (each tree node along its path), h and y within 1e-4 / 1e-3.
+template <class T> std::vector<T> dn(const T* d, size_t n) {
+    std::vector<T> h(n);
+    cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost);
+    return h;
+}
+uint16_t bf16_rn(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+double rel_err(const float* a, const double* b, size_t n) {
+    double m = 0;
+    for (size_t i = 0; i < n; ++i) m = std::max(m, std::fabs((double) a[i] - b[i]) / (1.0 + std::fabs(b[i])));
+    return m;
+}
+// rows `path` (window row indices, in order) through the conv from the state's history, the q/k L2 norm, the
+// recurrence from the state and the gated norm; h and y of the path's last row
+void cpu_path(const Geo& g, const std::vector<float>& st, const std::vector<float>& qkv, const std::vector<float>& z,
+              const std::vector<float>& cw, const std::vector<float>& gam, const std::vector<float>& ga,
+              const std::vector<float>& be, const std::vector<int>& path, GdnGate act, std::vector<double>& h_out,
+              std::vector<double>& y_out) {
+    const int SS = 128, C = 2 * g.h_k * SS + g.h_v * SS, VD = g.h_v * SS, qk = SS * g.h_k;
+    const float* hist = st.data() + (size_t) SS * g.h_v * SS;
+    std::vector<double> sd(st.begin(), st.begin() + (size_t) SS * g.h_v * SS), h((size_t) C), oc(SS);
+    for (size_t i = 0; i < path.size(); ++i) {
+        for (int c = 0; c < C; ++c) {
+            double win[4];
+            for (int j = 0; j < 4; ++j) {
+                const int src = (int) i - 3 + j;   // path position of tap j
+                win[j] = src >= 0 ? qkv[(size_t) path[(size_t) src] * C + c] : hist[(size_t) c * 3 + (size_t) (src + 3)];
+            }
+            double sum = 0;
+            for (int j = 0; j < 4; ++j) sum += win[j] * cw[(size_t) c * 4 + j];
+            h[(size_t) c] = sum / (1.0 + std::exp(-sum));
+        }
+        for (int hd = 0; hd < 2 * g.h_k; ++hd) {
+            double ss = 0;
+            for (int k = 0; k < SS; ++k) ss += h[(size_t) hd * SS + k] * h[(size_t) hd * SS + k];
+            for (int k = 0; k < SS; ++k) h[(size_t) hd * SS + k] /= std::sqrt(ss + 1e-6);
+        }
+        const int t = path[i];
+        y_out.assign((size_t) VD, 0.0);
+        for (int hd = 0; hd < g.h_v; ++hd) {
+            const int qh = hd % g.h_k;
+            const double gg = std::exp((double) ga[(size_t) t * g.h_v + hd]), b = be[(size_t) t * g.h_v + hd];
+            for (int j = 0; j < SS; ++j) {
+                double kv = 0;
+                for (int k = 0; k < SS; ++k) kv += sd[((size_t) k * g.h_v + hd) * SS + j] * h[(size_t) (qk + qh * SS + k)];
+                const double delta = (h[(size_t) (2 * qk + hd * SS + j)] - gg * kv) * b;
+                double o = 0;
+                for (int k = 0; k < SS; ++k) {
+                    double& v = sd[((size_t) k * g.h_v + hd) * SS + j];
+                    v = gg * v + h[(size_t) (qk + qh * SS + k)] * delta;
+                    o += v * h[(size_t) (qh * SS + k)];
+                }
+                oc[(size_t) j] = o / std::sqrt((double) SS);
+            }
+            double ss = 0;
+            for (int j = 0; j < SS; ++j) ss += oc[(size_t) j] * oc[(size_t) j];
+            const double sc = 1.0 / std::sqrt(ss / SS + 1e-6);
+            for (int j = 0; j < SS; ++j) {
+                const double zz = z[(size_t) t * VD + hd * SS + j], sg = 1.0 / (1.0 + std::exp(-zz));
+                y_out[(size_t) hd * SS + j] = oc[(size_t) j] * sc * gam[(size_t) j] * (act == GdnGate::Silu ? zz * sg : sg);
+            }
+        }
+    }
+    h_out = h;
+}
+// the split path's outputs of `seg` against the references above; out_* are its buffers, row r of segment k at
+// dst_row[k] + r (h, gate, beta, qkv) or at the window row (y, y16, yq)
+bool ada_reference(const Geo& g, const std::vector<int>& seg, const std::vector<float*>& states,
+                   const std::vector<int32_t*>& parents, const DecRecArgs& a, const std::vector<size_t>& dst_row,
+                   const float* out_h, const float* out_gate, const float* out_beta, const float* out_qkv, const float* out_y,
+                   const uint16_t* out_y16, const void* out_yq) {
+    const int SS = 128, C = 2 * g.h_k * SS + g.h_v * SS, VD = g.h_v * SS, E = g.n_embd;
+    int rows = 0;
+    for (int n : seg) rows += n;
+    const size_t sf = (size_t) SS * g.h_v * SS + (size_t) C * 3, qrow = (size_t) (VD / 32) * 36;
+    const bool silu = a.gate_act == GdnGate::Silu;
+    float *h_r, *g_r, *b_r, *y_r;
+    void* yq_r;
+    cudaMalloc(&h_r, (size_t) rows * C * 4); cudaMalloc(&g_r, (size_t) rows * g.h_v * 4); cudaMalloc(&b_r, (size_t) rows * g.h_v * 4);
+    cudaMalloc(&y_r, (size_t) rows * VD * 4); cudaMalloc(&yq_r, (size_t) rows * qrow);
+    const std::vector<float> qkv = dn(a.qkv, (size_t) rows * C), z = dn(a.z, (size_t) rows * VD), cw = dn(a.conv_w, (size_t) C * 4),
+                             gam = dn(a.gamma, SS);
+    bool ok = true;
+    double eh = 0, ey = 0;
+    int n_bit = 0, n_cpu = 0;
+    for (size_t k = 0, r0 = 0; k < seg.size(); r0 += seg[k++]) {
+        const int n = seg[k];
+        float* st = states[k];
+        gdn_ab_multi(a.x + r0 * E, a.w_alpha, a.w_beta, a.dt, a.ssm_a, g_r + r0 * g.h_v, b_r + r0 * g.h_v, E, g.h_v, n, S0);
+        const bool chain = parents.empty();
+        if (chain) gdn_conv_l2_multi(st + (size_t) SS * g.h_v * SS, a.qkv + r0 * C, a.conv_w, h_r + r0 * C, C, 2 * g.h_k, a.eps, n, S0, 0);
+        const bool bitwise = chain && n <= kVerifySegMaxT;
+        if (bitwise) {
+            gdn_step_norm_multi(st, h_r + r0 * C, C, g_r + r0 * g.h_v, b_r + r0 * g.h_v, a.z + r0 * VD, a.gamma, a.eps, y_r + r0 * VD,
+                                g.h_k, g.h_v, n, nullptr, S0, 0, silu);
+            native_quantize_q8_1(y_r + r0 * VD, (char*) yq_r + r0 * qrow, VD, n, S0);
+        }
+        cudaStreamSynchronize(S0);
+        const size_t d0 = dst_row[k];
+        ok = same("ref gate", g_r + r0 * g.h_v, out_gate + d0 * g.h_v, (size_t) n * g.h_v * 4) && ok;
+        ok = same("ref beta", b_r + r0 * g.h_v, out_beta + d0 * g.h_v, (size_t) n * g.h_v * 4) && ok;
+        if (out_qkv) ok = same("ref qkv", a.qkv + r0 * C, out_qkv + d0 * C, (size_t) n * C * 4) && ok;
+        if (chain) ok = same("ref h", h_r + r0 * C, out_h + d0 * C, (size_t) n * C * 4) && ok;
+        if (bitwise) {
+            ++n_bit;
+            ok = same("ref y", y_r + r0 * VD, out_y + r0 * VD, (size_t) n * VD * 4) && ok;
+            ok = same("ref yq", (char*) yq_r + r0 * qrow, (const char*) out_yq + r0 * qrow, (size_t) n * qrow) && ok;
+            const std::vector<float> yr = dn(y_r + r0 * VD, (size_t) n * VD);
+            const std::vector<uint16_t> y16 = dn(out_y16 + r0 * VD, (size_t) n * VD);
+            size_t d = 0;
+            for (size_t i = 0; i < yr.size(); ++i) d += y16[i] != bf16_rn(yr[i]);
+            if (d) std::printf("  ref y16: %zu values differ\n", d);
+            ok = ok && d == 0;
+            continue;
+        }
+        // the CPU reference, each row along its path (a chain's path is its rows so far)
+        ++n_cpu;
+        const std::vector<float> s0 = dn(st, sf), ga = dn(out_gate + d0 * g.h_v, (size_t) n * g.h_v),
+                                 be = dn(out_beta + d0 * g.h_v, (size_t) n * g.h_v), hg = dn(out_h + d0 * C, (size_t) n * C),
+                                 yg = dn(out_y + r0 * VD, (size_t) n * VD);
+        std::vector<int32_t> par((size_t) n, -1);
+        if (!chain) par = dn(parents[k], (size_t) n);
+        const std::vector<float> qs(qkv.begin() + (long) (r0 * C), qkv.begin() + (long) ((r0 + n) * C)),
+                                 zs(z.begin() + (long) (r0 * VD), z.begin() + (long) ((r0 + n) * VD));
+        for (int t = 0; t < n; ++t) {
+            std::vector<int> path;
+            if (chain) for (int u = 0; u <= t; ++u) path.push_back(u);
+            else {
+                for (int u = t; u >= 0; u = par[(size_t) u]) path.push_back(u);
+                std::reverse(path.begin(), path.end());
+            }
+            std::vector<double> hc, yc;
+            cpu_path(g, s0, qs, zs, cw, gam, ga, be, path, a.gate_act, hc, yc);
+            eh = std::max(eh, rel_err(hg.data() + (size_t) t * C, hc.data(), (size_t) C));
+            ey = std::max(ey, rel_err(yg.data() + (size_t) t * VD, yc.data(), (size_t) VD));
+        }
+    }
+    const bool cpu_ok = eh < 1e-4 && ey < 1e-3;
+    std::printf("  sm_89 reference: %d segment(s) bitwise vs the per-stage kernels, %d vs CPU (max rel err h %.2g y %.2g)%s\n",
+                n_bit, n_cpu, eh, ey, ok && cpu_ok ? "" : " FAIL");
+    for (void* p : {(void*) h_r, (void*) g_r, (void*) b_r, (void*) y_r, yq_r}) cudaFree(p);
+    return ok && cpu_ok;
+}
+#endif
 
 void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, bool in_place, bool tree = false) {
     const int SS = 128, C = 2 * g.h_k * SS + g.h_v * SS, VD = g.h_v * SS, E = g.n_embd;
@@ -143,6 +305,15 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
     ok = same("y16", o[0].y16, o[p].y16, (size_t) rows * VD * 2) && ok;
     ok = same("yq", o[0].yq, o[p].yq, yq_bytes) && ok;
     }
+#if BASALT_ADA
+    {
+        std::vector<size_t> dst_row;
+        for (size_t k = 0, r0 = 0; k < seg.size(); r0 += seg[k++]) dst_row.push_back(use_dst ? k * (2 * kDecMaxT / seg.size()) : r0);
+        DecRecArgs b = a;
+        ok = ada_reference(g, seg, states, parents, b, dst_row, o[1].h, o[1].gate, o[1].beta, use_dst ? o[1].qkv : nullptr, o[1].y,
+                           o[1].y16, o[1].yq) && ok;
+    }
+#endif
     std::printf("n_embd %d segments", E);
     for (int n : seg) std::printf(" %d", n);
     std::printf("%s%s%s%s: %s\n", use_dst ? ", dst" : "", gate == GdnGate::Silu ? ", silu" : "", in_place ? ", in place" : "",
@@ -174,6 +345,12 @@ int main() {
     run(small, {6, 3}, true, GdnGate::Sigmoid, true);
     for (const auto& m : mixes) run(big, m, true, GdnGate::Silu, true, true);
     run(small, {8, 5, 3}, false, GdnGate::Sigmoid, false, true);
+#if BASALT_ADA   // the Qwen4-35B-A3B geometry (hidden 2048, 32 value heads)
+    const Geo a3b{2048, 16, 32};
+    for (const auto& m : mixes) run(a3b, m, false, GdnGate::Sigmoid, false);
+    for (const auto& m : mixes) run(a3b, m, true, GdnGate::Silu, true);
+    for (const auto& m : mixes) run(a3b, m, true, GdnGate::Sigmoid, true, true);
+#endif
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }
