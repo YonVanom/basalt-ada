@@ -15,7 +15,6 @@
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
-#include "basalt/core/cuda_cc.hpp"
 
 #include <cuda_runtime.h>
 
@@ -28,6 +27,7 @@
 #include <random>
 #include <string>
 #include <vector>
+#include "basalt/core/cuda_cc.hpp"
 
 namespace {
 

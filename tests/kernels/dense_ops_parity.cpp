@@ -8,7 +8,6 @@
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
-#include "basalt/core/cuda_cc.hpp"
 
 #include <cuda_runtime.h>
 
@@ -18,6 +17,7 @@
 #include <cstring>
 #include <random>
 #include <vector>
+#include "basalt/core/cuda_cc.hpp"
 
 namespace {
 

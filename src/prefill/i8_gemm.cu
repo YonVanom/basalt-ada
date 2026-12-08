@@ -6,7 +6,6 @@
 // Here on the int8 mma (m16n8k32 s8, int32 accumulators: exact over any K the models have).
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/prefill/i8_rows.cuh"
-#include "basalt/core/cuda_cc.hpp"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -20,6 +19,7 @@
 #include <string>
 
 #include "basalt/log.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 namespace basalt::prefill::i8 {
 namespace {

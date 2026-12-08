@@ -4,7 +4,6 @@
 #include "basalt/kernels/kv_cells.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
-#include "basalt/core/cuda_cc.hpp"
 #define GGML_COMMON_DECL_CUDA
 #include "basalt/ggml/ggml_common.h"
 #include "philox.cuh"
@@ -21,6 +20,7 @@
 #include <cmath>
 #include <cstdlib>
 #include "basalt/log.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 namespace basalt::kernels {
 namespace {

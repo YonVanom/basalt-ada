@@ -4,7 +4,6 @@
 // - Smaller / narrower shapes: 2-CTA/SM warp-specialized 64x64 TMA kernel (35 KiB SMEM, ldmatrix.x4 A & B, 0 spills).
 // - Quantizer: vectorized 128-element warp quantizer (4 blocks of 32 floats per warp via float4/char4).
 #include "basalt/prefill/q8_gemm.hpp"
-#include "basalt/core/cuda_cc.hpp"
 
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -15,6 +14,7 @@
 #include <cstring>
 
 #include "basalt/log.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 namespace basalt::prefill::q8 {
 namespace {

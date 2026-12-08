@@ -10,7 +10,6 @@
 // sweep over 12288 rows on the 128 x 256 tiles, per epilogue; a fit of the time a tile against its K stages splits it
 // into a cost a stage and a fixed cost a tile. BASALT_I8_RASTER applies as in the engine.
 #include "basalt/prefill/i8_gemm.hpp"
-#include "basalt/core/cuda_cc.hpp"
 
 #include <cuda_runtime.h>
 
@@ -24,6 +23,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "basalt/core/cuda_cc.hpp"
 
 namespace i8 = basalt::prefill::i8;
 
