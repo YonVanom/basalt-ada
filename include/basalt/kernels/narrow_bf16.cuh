@@ -9,7 +9,12 @@
 
 #include <cuda_runtime.h>
 
-#if defined(__CUDACC_VER_MAJOR__) && \
+#include "basalt/core/cuda_cc.hpp"
+#if BASALT_ADA_DEVICE
+#include "basalt/kernels/ada_cvt.cuh"   // sm_89: no bf16x2 cvt from E4M3/E2M1, no E2M1 cvt at all, no mul.rn.bf16x2
+#endif
+
+#if defined(__CUDACC_VER_MAJOR__) && !BASALT_ADA_DEVICE && \
     (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
 #define BASALT_CVT_BF16X2_NARROW 1
 #else
@@ -45,6 +50,9 @@ __device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 through f16x2
 __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[4]) {
     unsigned f[4];
+#if BASALT_ADA_DEVICE
+    ada::e2m1x8_f16x2(w, f);
+#else
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
         "mov.b32 {b0, b1, b2, b3}, %4;\n"
@@ -55,6 +63,7 @@ __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[
         "}\n"
         : "=r"(f[0]), "=r"(f[1]), "=r"(f[2]), "=r"(f[3])
         : "r"(w));
+#endif
 #pragma unroll
     for (int i = 0; i < 4; ++i) h[i] = f16x2_bf16x2(f[i]);
 }
@@ -94,7 +103,11 @@ __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, un
     unsigned t[4];
     e2m1x8_bf16x2_via_f16(w, t);
 #pragma unroll
+#if BASALT_ADA_DEVICE
+    for (int i = 0; i < 4; ++i) h[i] = ada::mul_bf16x2(t[i], sc);
+#else
     for (int i = 0; i < 4; ++i) asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(h[i]) : "r"(t[i]), "r"(sc));
+#endif
 #endif
 }
 
