@@ -18,6 +18,7 @@
 // longer, its waits give up at the bound and set the abort word (wait_abort.hpp) instead of trapping, the resident CTAs
 // leave, the last one runs on an SM they free, the launch ends cleanly, and the next launch is bitwise again.  The mid_chain_hold build has a short bound for this.
 #include "basalt/kernels/gdn_window.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -425,6 +426,11 @@ static int a3b_parity() {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+#if BASALT_ADA
+    (void) argc; (void) argv;
+    std::printf("mid_chain_parity: the mid chain is TMA (sm_90+), off on sm_89 (Ada port); skipped\n");
+    return 77;
+#endif
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--a3b-bench") == 0) return a3b_bench();
     for (int i = 1; i < argc; ++i)

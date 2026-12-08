@@ -15,6 +15,7 @@
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 #include <cuda_runtime.h>
 
@@ -561,6 +562,37 @@ int main(int argc, char** argv) {
     int dev = 0, major = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+#if BASALT_ADA
+    // sm_89 (Ada port): dense_tc and dense_tc_pair take only the int8 rows, on dense_sk (the tile kernels are TMA): those
+    // cases, alone and in the engine's pairs, each column bitwise across T = 1..40 and 41..256 and against native_mmvq,
+    // and the shared expert's down projection; dense_tc_supported and dense_tc_type_on must refuse every other type
+    {
+        (void) argc; (void) argv;
+        cudaStream_t s;
+        cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
+        bool ok = true;
+        const Case* q = nullptr; const Case* z = nullptr; const Case* kv = nullptr;
+        for (const Case& c : CASES) {
+            if (c.type == basalt::kernels::kNativeI8Row) {
+                ok = parity(c, s) && ok;
+                ok = i8_wide_identity(c, nullptr, s) && ok;
+            } else if (basalt::kernels::dense_tc_supported(c.type, c.n_in) || basalt::kernels::dense_tc_type_on(c.type)) {
+                std::printf("%-12s type %d: dense_tc admits it on sm_89  FAIL\n", c.name, c.type);
+                ok = false;
+            }
+            if (std::strcmp(c.name, "qkv I8ROW") == 0) q = &c;
+            if (std::strcmp(c.name, "z I8ROW") == 0) z = &c;
+            if (std::strcmp(c.name, "kv I8ROW") == 0) kv = &c;
+        }
+        ok = pair_parity(*q, *z, s) && ok;         // the GDN qkv and z pair
+        ok = pair_parity(*kv, *kv, s) && ok;       // the attention k and v pair
+        ok = i8_wide_identity(*q, z, s) && ok;
+        ok = i8_wide_identity(*kv, kv, s) && ok;
+        ok = swiglu_down_identity(512, 2048, s) && ok;
+        std::printf("%s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
+#endif
     if (major < 9) {
         std::printf("dense_tc needs thread-block clusters; skipped\n");
         return 77;

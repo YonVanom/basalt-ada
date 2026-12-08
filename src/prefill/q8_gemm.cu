@@ -4,6 +4,7 @@
 // - Smaller / narrower shapes: 2-CTA/SM warp-specialized 64x64 TMA kernel (35 KiB SMEM, ldmatrix.x4 A & B, 0 spills).
 // - Quantizer: vectorized 128-element warp quantizer (4 blocks of 32 floats per warp via float4/char4).
 #include "basalt/prefill/q8_gemm.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -99,6 +100,9 @@ __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^
 
 __global__ __launch_bounds__(160, 2)
 void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
+#if BASALT_ADA_DEVICE
+    __trap();   // TMA and mbarrier transaction counts: sm_90+. gemm_segmented refuses sm_89 before launching this
+#else
     constexpr int BT = 64, BR = 64, WT = 2, WR = 2;
     constexpr int WTOK = 32, WROW = 32, MT = 2, MR = 4;
     constexpr int ACT_B = ST * BT * BK, W_B = ST * BR * BK;
@@ -260,10 +264,14 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
             }
         }
     }
+#endif
 }
 
 __global__ __launch_bounds__(512, 1)
 void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
+#if BASALT_ADA_DEVICE
+    __trap();   // TMA and mbarrier transaction counts: sm_90+. gemm_segmented refuses sm_89 before launching this
+#else
     constexpr int BT = 128, BR = 128, WR = 4;
     constexpr int WTOK = 32, WROW = 32, MT = 2, MR = 4;
     constexpr int ACT_B = ST * BT * BK, W_B = ST * BR * BK;
@@ -410,6 +418,7 @@ void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
             }
         }
     }
+#endif
 }
 
 __global__ void quantize_q8_planes_vec4_kernel(const float* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
@@ -543,6 +552,11 @@ void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act,
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi,
                     void* stream) {
     if (rows <= 0 || nseg < 1) return;
+#if BASALT_ADA
+    // the TMA kernels are sm_90+; only Inkling's prompt path calls this, and the Ada port builds qwen4exp only
+    basalt::log::error("basalt", "prefill q8: the TMA GEMM is not available on sm_89");
+    std::exit(1);
+#endif
     if (nseg > MAX_SEG || w_cols % 64 != 0) {
         basalt::log::error("basalt", "prefill q8: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);

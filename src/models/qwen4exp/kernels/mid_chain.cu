@@ -567,6 +567,8 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         }
     }
 #undef STP
+#elif BASALT_ADA_DEVICE
+    __trap();   // TMA, mbarrier transaction counts: sm_90+. mid_chain_init leaves the chain off on sm_89
 #endif
 }
 
@@ -649,6 +651,12 @@ void MID_FN(mid_chain_init)() {
     MidDev& d = mid_dev();
     if (d.checked) return;
     d.checked = true;
+#if BASALT_ADA
+    // k_mid is TMA and mbarrier transaction counts (sm_90+): not available on sm_89, mid_chain_supported stays false and
+    // the layer runs the unfused projections (dense_proj)
+    basalt::log::info("basalt", "mid_chain: not available on sm_89: the unfused kernels run");
+    return;
+#endif
     int dev = 0, optin = 0, sms = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);

@@ -15,6 +15,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1509,17 +1510,27 @@ void launch_wide_one(const void* w, const void* x, float* y, int n_in, int n_out
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 
 bool dense_tc_supported(int t, int n_in) noexcept {
+#if BASALT_ADA
+    // sm_89: only the int8 rows, on dense_sk (cp.async, no TMA); every other type takes native_mmvq
+    return t == kNativeI8Row && (n_in == 2048 || n_in == 4096);
+#endif
     return n_in > 0 && n_in % 512 == 0 &&
            (t == 12 || t == 13 || t == 14 || t == 23 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row);
 }
 
 bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
+#if BASALT_ADA
+    return t == kNativeI8Row && dense_sk_supported(n_in, 1, n_out, 0, w, nullptr, nullptr);
+#endif
     if (t == 21) return n_in > 0 && n_in % 512 == 0 && n_out > 0 && one_ok<21>(w, n_in, n_out);
     return dense_tc_supported(t, n_in);
 }
 
 bool dense_tc_type_on(int t) noexcept {
     if (t == kNativeI8Row) return true;
+#if BASALT_ADA
+    return false;
+#endif
     constexpr int m = 255;   // Q4_K, Q5_K, Q6_K, IQ4_XS, IQ3_S, Q3_K, Q2_0, Q8_0
     return (m & (t == 12 ? 1 : t == 13 ? 2 : t == 14 ? 4 : t == 23 ? 8 : t == 21 ? 16 : t == 11 ? 32 : t == 42 ? 64 : t == 8 ? 128 : 0)) != 0;
 }
@@ -1571,6 +1582,12 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
         dense_sk(w, y, n_out, nullptr, nullptr, 0, x, n_in, ncols, stream);
         return;
     }
+#if BASALT_ADA
+    // the tile kernels are TMA (sm_90+): dense_tc_supported admits only dense_sk's shapes on sm_89
+    basalt::log::error("basalt", "dense_tc: type %d n_in %d n_out %d ncols %d: no sm_89 kernel (dense_tc_supported is false)",
+                       type, n_in, n_out, ncols);
+    std::exit(1);
+#endif
     if (ncols > kMaxCols && wide_ok(type, w, x, n_in) && dense_tc_supported(type, n_in, n_out, w)) {
         launch_wide_one(w, x, y, n_in, n_out, ncols, (cudaStream_t) stream);
         const cudaError_t e = cudaGetLastError();
@@ -1591,6 +1608,9 @@ bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
         return t == 12 || t == 13 || t == 14 || t == 21 || t == 23 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row;
     };
     if (!ok(t0) || !ok(t1) || n_in <= 0 || n_in % 512 != 0) return false;
+#if BASALT_ADA
+    return t0 == kNativeI8Row && t1 == kNativeI8Row && (n_in == 2048 || n_in == 4096);   // dense_sk's pair on sm_89
+#endif
     const int tb = 16 * (n_in / 256) * std::max(sb_bytes_lq(t0), sb_bytes_lq(t1));
     return 128 + 8 * 16 * kMaxCols * 4 + 2048 + 2 * tb <= 99 * 1024;
 }
@@ -1649,6 +1669,11 @@ void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const 
         dense_sk(w0, y0, n_out0, w1, y1, n_out1, x_q8_1, n_in, ncols, stream);
         return;
     }
+#if BASALT_ADA
+    basalt::log::error("basalt", "dense_tc_pair: types %d/%d n_in %d n_out %d/%d ncols %d: no sm_89 kernel (not dense_sk's shapes)",
+                       t0, t1, n_in, n_out0, n_out1, ncols);
+    std::exit(1);
+#endif
     if (ncols > kMaxCols && t0 == kNativeI8Row && t1 == kNativeI8Row && wide_ok(t0, w0, x_q8_1, n_in) &&
         wide_ok(t1, w1, x_q8_1, n_in) && dense_tc_pair_supported(t0, t1, n_in)) {
         const PairMat m0{(const uint8_t*) w0, y0, t0, n_out0}, m1{(const uint8_t*) w1, y1, t1, n_out1};
@@ -1668,13 +1693,23 @@ void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const 
 }
 
 void dense_tc_l2_prefetch(const void* w, size_t bytes, void* stream) {
+#if BASALT_ADA
+    (void) w; (void) bytes; (void) stream;
+    return;   // the bulk L2 prefetch is sm_90+; the kernel's sm_89 body is empty
+#endif
     if (((uintptr_t) w & 15) != 0 || bytes < 16) return;
     launch_pdl(dense_tc_l2_kernel, dim3(16), dim3(32), 0, (cudaStream_t) stream, (const uint8_t*) w, bytes);
 }
 
 int dense_tc_pair_mask() { return g_pair; }
 
+#if BASALT_ADA
+// sm_89: no mid chain (4) and no QSA q-projection halves (8), both TMA; the projections' bits stay, dense_tc_supported
+// admitting only the int8 rows (dense_sk)
+int dense_tc_mask() { return 1 | 16; }
+#else
 int dense_tc_mask() { return 29; }   // DEC_DTC 1 | 4 | 8 | 16 (see src/core/verify/)
+#endif
 
 #endif
 }  // namespace basalt::kernels
