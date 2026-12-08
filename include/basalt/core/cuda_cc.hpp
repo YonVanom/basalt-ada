@@ -11,9 +11,18 @@
 #define BASALT_CUDA_CC 120
 #endif
 
+/// BASALT_ADA: this build is the Ada (sm_89, RTX 40) port. Code that needs an sm_90+ feature (thread-block clusters,
+/// TMA / cp.async.bulk, mbarrier transaction counts, block-scaled FP4/FP8 MMA) keeps its Blackwell body unchanged and
+/// adds an Ada body behind this macro (host code) or behind BASALT_ADA_DEVICE (device code).
+#if BASALT_CUDA_CC == 89
+#define BASALT_ADA 1
+#else
+#define BASALT_ADA 0
+#endif
+
 namespace basalt::core {
 
-inline constexpr int kCudaCC = BASALT_CUDA_CC;          ///< 120 or 121
+inline constexpr int kCudaCC = BASALT_CUDA_CC;          ///< 120 or 121, or 89 for the Ada (RTX 40) port
 inline constexpr int kCudaCCMajor = kCudaCC / 10;
 inline constexpr int kCudaCCMinor = kCudaCC % 10;
 

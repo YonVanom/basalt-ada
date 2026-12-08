@@ -24,13 +24,19 @@ endif()
 set(BASALT_CUDA_CC "")
 foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
   string(REGEX REPLACE "[-a].*$" "" _base "${_a}")     # 120-real / 121a are still 120 / 121
-  if(NOT _base MATCHES "^(120|121)$" OR (BASALT_CUDA_CC AND NOT _base STREQUAL BASALT_CUDA_CC))
+  if(NOT _base MATCHES "^(89|120|121)$" OR (BASALT_CUDA_CC AND NOT _base STREQUAL BASALT_CUDA_CC))
     message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': basalt builds for one compute capability, 12.0 or 12.1 (peer-arch kernels are compiled separately)")
   endif()
   set(BASALT_CUDA_CC ${_base})
 endforeach()
 # the architecture of the targets that use the FP4 / block-scaled tensor-core instructions
-set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}a-real")
+# sm_89 (Ada, RTX 40) has no arch-specific "a" variant: the targets that ask for it build for plain sm_89, and their
+# Blackwell-only instructions are behind BASALT_ADA (include/basalt/core/cuda_cc.hpp) in the sources.
+if(BASALT_CUDA_CC STREQUAL "89")
+  set(BASALT_CUDA_ARCH_A "89-real")
+else()
+  set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}a-real")
+endif()
 add_compile_definitions(BASALT_CUDA_CC=${BASALT_CUDA_CC})
 if(BASALT_ARM64)
   include(${CMAKE_CURRENT_LIST_DIR}/arm64.cmake)
