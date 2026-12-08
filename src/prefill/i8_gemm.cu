@@ -19,6 +19,7 @@
 #include <string>
 
 #include "basalt/log.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 namespace basalt::prefill::i8 {
 namespace {
@@ -152,6 +153,10 @@ __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^
 
 template <class C>
 __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ Args p) {
+#if BASALT_ADA_DEVICE
+    // TMA, mbarrier transaction counts: sm_90+. An Ada build runs ada_gemm_kernel instead and never launches this.
+    __trap();
+#else
     extern __shared__ __align__(1024) unsigned char raw[];
     unsigned char* act = raw;
     unsigned char* wt = raw + C::ACT;
@@ -386,6 +391,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                 }
             }
     });
+#endif
 }
 
 // The splits' sums of a split-K product added (exact in int32, so in any order) and stored as the GEMM's epilogue would:
@@ -406,6 +412,228 @@ __global__ void __launch_bounds__(256) finish_kernel(const int* __restrict__ par
     const float2 swv = *reinterpret_cast<const float2*>(w_scale + r);
     i8_store2(dst, ld, tk, r, make_float2(i8_value(s.x, sa, swv.x), i8_value(s.y, sa, swv.y)), epi);
 }
+
+#if BASALT_ADA
+// ---- The Ada (sm_89) body of gemm_kernel ----
+// sm_89 has no TMA, no mbarrier transaction counts and no setmaxnreg, so there is no producer warp: every warp issues
+// 16-byte cp.async copies of a stage's activation and weight tiles into a ring of ST stages (cp.async groups and
+// __syncthreads), zero-filled past the tokens and past a segment's rows as the TMA box's out-of-bounds fill is, and
+// runs gemm_kernel's consumer math on them: the same ldmatrix fragments and mma m16n8k32 s8 over the whole K, so the
+// same exact int32 sums, and the same epilogues (the scales read from global memory rather than from a shared copy:
+// the same values). A CTA runs one piece, gemm_kernel's: an output tile, or a K split's share of it (ada_plan_of takes
+// neither stream-K nor persistent CTAs). A ring stage holds BKA of a plan k tile's 128 columns.
+template <int BT_, int BR_, int WT_, int WR_, int ST_, int BKA_, int MINB_>
+struct ACfg {
+    static constexpr int BT = BT_, BR = BR_, WT = WT_, WR = WR_, ST = ST_, BKA = BKA_, MINB = MINB_;
+    static constexpr int NT = WT * WR * 32;
+    static constexpr int WTOK = BT / WT, WROW = BR / WR;
+    static constexpr int MT = WTOK / 16, MR = WROW / 8;
+    static constexpr int SUB = BK / BKA;   // ring stages a plan k tile
+    static constexpr int CH = BKA / 16;    // 16-byte chunks a tile row
+    static constexpr int STAGE = (BT + BR) * BKA;
+    static constexpr int SMEM = ST * STAGE;
+    static constexpr int LOADS = (BT + BR) * CH / NT;   // a thread's copies a stage
+    static_assert(BKA == 64 || BKA == 128);
+    static_assert(WTOK % 16 == 0 && WROW % 16 == 0 && MR % 4 == 0 && ST >= 2);
+    static_assert((BT + BR) * CH % NT == 0 && BT * CH % NT == 0, "a thread's copies a stage: whole, activation rows first");
+    static_assert(SMEM <= 99 * 1024 && MINB * SMEM <= 100 * 1024);
+};
+// a [rows][BKA] tile's XOR swizzle in 16-byte chunks: the 8 rows of a ldmatrix 8 x 8 matrix fall in 8 bank groups
+template <int BKA> __device__ __forceinline__ int asw(int row, int byte) {
+    if constexpr (BKA == 128) return row * 128 + (byte ^ ((row & 7) << 4));
+    else return row * 64 + (byte ^ (((row >> 1) & 3) << 4));
+}
+// 16 bytes, or (ok false) 16 zero bytes without a read
+__device__ __forceinline__ void cp_async16(void* dst, const void* src, bool ok) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(su(dst)), "l"(src), "r"(ok ? 16 : 0) : "memory");
+}
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
+
+// the CTA's piece: segment, first weight row, first token, its K split's ring stages [kt0, kt0 + kn)
+struct APiece {
+    int si, row0, tok0, kt0, kn, split;
+};
+// CTA b's tile and K split: gemm_kernel's piece_of (the raster of p.group token tiles, then the next row tile)
+template <class C>
+__device__ __forceinline__ APiece a_piece(const Args& p, int b) {
+    const int row_tiles = p.tiles / p.tok_tiles;
+    const int split = b / p.tiles, tile = b - split * p.tiles;
+    const int first = tile / (p.group * row_tiles) * p.group;
+    const int gsz = min(p.group, p.tok_tiles - first), in = tile - first * row_tiles;
+    const int row_tile = in / gsz, tok_tile = first + in % gsz;
+    int si = 0;
+    for (int i = 1; i < p.nseg; ++i)
+        if (row_tile >= p.seg[i].tile0) si = i;
+    const int kn = p.k_tiles / p.splits * C::SUB;
+    return APiece{si, (row_tile - p.seg[si].tile0) * C::BR, tok_tile * C::BT, split * kn, kn, split};
+}
+
+template <class C>
+__global__ void __launch_bounds__(C::NT, C::MINB) ada_gemm_kernel(const __grid_constant__ Args p) {
+#if BASALT_ADA_DEVICE
+    extern __shared__ __align__(128) unsigned char raw[];
+    const int64_t K = (int64_t) p.k_tiles * BK;
+    const APiece pc = a_piece<C>(p, (int) blockIdx.x);
+    const Seg sg = p.seg[pc.si];
+    const int8_t* A = reinterpret_cast<const int8_t*>(p.tm[0].w[0]);
+    const int8_t* W = reinterpret_cast<const int8_t*>(p.tm[1 + pc.si].w[0]);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wtk = warp / C::WR, wrw = warp % C::WR;
+    // stage kt of the piece into ring slot kt % ST (past the last stage an empty group, so the waits count alike)
+    auto issue = [&](int kt) {
+        if (kt < pc.kn) {
+            unsigned char* st = raw + (kt % C::ST) * C::STAGE;
+            const int64_t kb = (int64_t) (pc.kt0 + kt) * C::BKA;
+#pragma unroll
+            for (int j = 0; j < C::LOADS; ++j) {
+                const int i = tid + j * C::NT, row = i / C::CH, ch = i - row * C::CH;
+                if (row < C::BT) {   // uniform over j's whole block: BT * CH is a multiple of NT
+                    const int tk = pc.tok0 + row;
+                    const bool ok = tk < p.ntok;
+                    cp_async16(st + asw<C::BKA>(row, ch * 16), A + (ok ? (int64_t) tk * K + kb + ch * 16 : 0), ok);
+                } else {
+                    const int r = row - C::BT, wr = pc.row0 + r;
+                    const bool ok = wr < sg.rows;
+                    cp_async16(st + C::BT * C::BKA + asw<C::BKA>(r, ch * 16), W + (ok ? (int64_t) wr * K + kb + ch * 16 : 0), ok);
+                }
+            }
+        }
+        cp_commit();
+    };
+#pragma unroll
+    for (int s = 0; s < C::ST - 1; ++s) issue(s);
+    const int am = lane >> 3, a_row = (lane & 7) + ((am & 1) << 3), a_col = (am >> 1) * 16;
+    const int b_row = (lane & 7) + ((lane >> 4) << 3), b_col = ((lane >> 3) & 1) * 16;
+    int acc[C::MT][C::MR][4] = {};
+    for (int kt = 0; kt < pc.kn; ++kt) {
+        cp_wait<C::ST - 2>();   // this thread's copies of stage kt landed
+        __syncthreads();        // every thread's; and every warp is past stage kt - 1, whose slot the issue refills
+        issue(kt + C::ST - 1);
+        const unsigned char* as = raw + (kt % C::ST) * C::STAGE;
+        const unsigned char* ws = as + C::BT * C::BKA;
+        unsigned af[2][C::MT][4], bf[2][C::MR][2];
+        auto load = [&](int ks, unsigned (&a)[C::MT][4], unsigned (&b)[C::MR][2]) {
+#pragma unroll
+            for (int mt = 0; mt < C::MT; ++mt)
+                ldsm4(a[mt][0], a[mt][1], a[mt][2], a[mt][3], su(as + asw<C::BKA>(wtk * C::WTOK + mt * 16 + a_row, ks * 32 + a_col)));
+#pragma unroll
+            for (int mr = 0; mr < C::MR; mr += 2)
+                ldsm4(b[mr][0], b[mr][1], b[mr + 1][0], b[mr + 1][1],
+                      su(ws + asw<C::BKA>(wrw * C::WROW + mr * 8 + b_row, ks * 32 + b_col)));
+        };
+        load(0, af[0], bf[0]);
+#pragma unroll
+        for (int ks = 0; ks < C::BKA / 32; ++ks) {
+            const int slot = ks & 1;
+            if (ks + 1 < C::BKA / 32) load(ks + 1, af[slot ^ 1], bf[slot ^ 1]);
+#pragma unroll
+            for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+                for (int mr = 0; mr < C::MR; ++mr)
+                    mma_s8(acc[mt][mr], af[slot][mt][0], af[slot][mt][1], af[slot][mt][2], af[slot][mt][3], bf[slot][mr][0],
+                           bf[slot][mr][1]);
+        }
+    }
+    cp_wait<0>();
+    {
+        // gemm_kernel's epilogue, the scales read from global memory
+        const int g = lane >> 2, q = lane & 3, c2 = 2 * q;
+        const bool bf = p.epi == (int) Epilogue::StoreBF16;
+        const bool scaled = p.part == nullptr;
+        const bool wide = scaled && sg.wide;
+        const int rw = pc.row0 + wrw * C::WROW;
+        float2 swv[C::MR];   // the row scales of this lane's column pairs (0 past the segment's rows)
+#pragma unroll
+        for (int mr = 0; mr < C::MR; ++mr) {
+            const int r = rw + mr * 8 + c2;
+            swv[mr] = scaled && r < sg.rows ? make_float2(__ldg(sg.scale + r), __ldg(sg.scale + r + 1)) : make_float2(0.0f, 0.0f);
+        }
+        // One branch a store form, each with fully unrolled loops and no early exit before a shuffle, so the
+        // accumulators stay in registers (indexed by constants) through the main loop.
+        if (wide && bf) {   // 16-byte runs of 8 BF16 columns: the quad transposes its pairs
+#pragma unroll
+            for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int tk = pc.tok0 + wtk * C::WTOK + mt * 16 + g + h * 8;
+                    const bool tok_ok = tk < p.ntok;
+                    const float sa = tok_ok ? __ldg(p.a_scale + tk) : 0.0f;
+#pragma unroll
+                    for (int j = 0; j < C::MR; j += 4) {
+                        unsigned w[4];
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const __nv_bfloat162 b = __floats2bfloat162_rn(i8_value(acc[mt][j + i][2 * h], sa, swv[j + i].x),
+                                                                           i8_value(acc[mt][j + i][2 * h + 1], sa, swv[j + i].y));
+                            w[i] = *reinterpret_cast<const unsigned*>(&b);
+                        }
+                        quad_transpose(w, q);
+                        const int r = rw + (j + q) * 8;
+                        if (tok_ok && r < sg.rows)
+                            *reinterpret_cast<uint4*>(static_cast<__nv_bfloat16*>(sg.dst) + (int64_t) tk * sg.ld + r) =
+                                make_uint4(w[0], w[1], w[2], w[3]);
+                    }
+                }
+        } else if (wide) {   // 16-byte runs of 4 FP32 columns: lane pairs swap halves
+#pragma unroll
+            for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int tk = pc.tok0 + wtk * C::WTOK + mt * 16 + g + h * 8;
+                    const bool tok_ok = tk < p.ntok;
+                    const float sa = tok_ok ? __ldg(p.a_scale + tk) : 0.0f;
+#pragma unroll
+                    for (int j = 0; j < C::MR; j += 2) {
+                        const bool odd = (q & 1) != 0;
+                        const float2 v0 = make_float2(i8_value(acc[mt][j][2 * h], sa, swv[j].x),
+                                                      i8_value(acc[mt][j][2 * h + 1], sa, swv[j].y));
+                        const float2 v1 = make_float2(i8_value(acc[mt][j + 1][2 * h], sa, swv[j + 1].x),
+                                                      i8_value(acc[mt][j + 1][2 * h + 1], sa, swv[j + 1].y));
+                        const float2 send = odd ? v0 : v1;
+                        const float2 got =
+                            make_float2(__shfl_xor_sync(0xffffffffu, send.x, 1), __shfl_xor_sync(0xffffffffu, send.y, 1));
+                        const float4 o = odd ? make_float4(got.x, got.y, v1.x, v1.y) : make_float4(v0.x, v0.y, got.x, got.y);
+                        const int r = rw + (j + odd) * 8 + 4 * (q >> 1);
+                        if (tok_ok && r < sg.rows) *reinterpret_cast<float4*>(static_cast<float*>(sg.dst) + (int64_t) tk * sg.ld + r) = o;
+                    }
+                }
+        } else if (p.part != nullptr) {   // the split's exact sums; finish_kernel adds the splits and scales them
+#pragma unroll
+            for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int tk = pc.tok0 + wtk * C::WTOK + mt * 16 + g + h * 8;
+                    int* prow = p.part + ((int64_t) pc.split * p.ntok + tk) * p.part_ld + sg.part_off;
+#pragma unroll
+                    for (int mr = 0; mr < C::MR; ++mr) {
+                        const int r = rw + mr * 8 + c2;
+                        if (tk < p.ntok && r < sg.rows)
+                            *reinterpret_cast<int2*>(prow + r) = make_int2(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
+                    }
+                }
+        } else {   // pairs of columns: Store, Add, or a BF16 output whose runs are off 16 bytes
+#pragma unroll
+            for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int tk = pc.tok0 + wtk * C::WTOK + mt * 16 + g + h * 8;
+                    const bool tok_ok = tk < p.ntok;
+                    const float sa = tok_ok ? __ldg(p.a_scale + tk) : 0.0f;
+#pragma unroll
+                    for (int mr = 0; mr < C::MR; ++mr) {
+                        const int r = rw + mr * 8 + c2;
+                        if (tok_ok && r < sg.rows)   // the segment's last tile past its rows
+                            i8_store2(sg.dst, sg.ld, tk, r,
+                                      make_float2(i8_value(acc[mt][mr][2 * h], sa, swv[mr].x),
+                                                  i8_value(acc[mt][mr][2 * h + 1], sa, swv[mr].y)),
+                                      p.epi);
+                    }
+                }
+        }
+    }
+#endif
+}
+#endif  // BASALT_ADA
 
 // The few-token form (decode and verify windows): one warp per weight row, the row read once for every token, the
 // exact int32 dot product and then the GEMM's own epilogue arithmetic, so the bits are the GEMM's.
@@ -655,6 +883,67 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
     }
 }
 
+#if BASALT_ADA
+// The Ada tiles, all 128 weight rows wide (ada_plan_of picks one by its token count BT), tuned on an RTX 4090: 128
+// tokens by four warps of 64 x 64 and 64 tokens by eight warps of 32 x 32, two CTAs an SM; 32 tokens by four warps of
+// 32 x 32, three CTAs an SM; rings of 64-column stages (the 128-column stages of one CTA an SM measured slower).
+using AdaMid = ACfg<128, 128, 2, 2, 3, 64, 2>;
+using AdaSmall = ACfg<64, 128, 2, 4, 4, 64, 2>;
+using AdaTiny = ACfg<32, 128, 1, 4, 3, 64, 3>;
+static_assert(AdaMid::BR == 128 && AdaSmall::BR == 128 && AdaTiny::BR == 128, "ada_plan_of counts 128-row tiles");
+// launch() for ada_gemm_kernel: a CTA a tile and K split (the splits' int32 sums in `part`, then finish_kernel), the
+// matrices' base pointers in the descriptors' first words
+template <class C>
+void ada_launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi,
+                cudaStream_t stream, int splits, int* part) {
+    static std::atomic<bool> raised[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) { basalt::log::error("basalt", "i8 gemm: device %d out of range", dev); std::exit(1); }
+    if (!raised[dev].load(std::memory_order_acquire)) {
+        if (cudaFuncSetAttribute(ada_gemm_kernel<C>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM) != cudaSuccess) {
+            basalt::log::error("basalt", "i8 gemm: shared-memory opt-in failed");
+            std::exit(1);
+        }
+        raised[dev].store(true, std::memory_order_release);
+    }
+    if (((uintptr_t) act & 15) != 0) {
+        basalt::log::error("basalt", "i8 gemm: activations off 16 bytes");
+        std::exit(1);
+    }
+    Args p{};
+    p.tm[0].w[0] = (unsigned long long) (uintptr_t) act;
+    int tiles = 0;
+    for (int i = 0; i < nseg; ++i) {
+        const Segment& s = seg[i];
+        p.tm[1 + i].w[0] = (unsigned long long) (uintptr_t) s.w;
+        p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows,
+                    tiles, nullptr, p.part_ld, wide_stores(s, epi)};
+        tiles += (int) ((s.rows + C::BR - 1) / C::BR);
+        p.part_ld += (int) s.rows;
+    }
+    p.a_scale = plane_scales(const_cast<void*>(act), tokens, w_cols);
+    p.nseg = nseg;
+    p.ntok = (int) tokens;
+    p.tok_tiles = (int) ((tokens + C::BT - 1) / C::BT);
+    p.group = raster_group(p.tok_tiles);
+    p.k_tiles = (int) (w_cols / BK);
+    p.epi = (int) epi;
+    p.tiles = tiles * p.tok_tiles;
+    p.splits = splits;
+    p.part = splits > 1 ? part : nullptr;
+    ada_gemm_kernel<C><<<(unsigned) ((int64_t) p.tiles * splits), C::NT, C::SMEM, stream>>>(p);
+    ck("gemm");
+    for (int i = 0; splits > 1 && i < nseg; ++i) {
+        const int64_t n = tokens * (seg[i].rows / 2);
+        finish_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(part + p.seg[i].part_off, p.part_ld, splits, (int) tokens,
+                                                                       (int) seg[i].rows, p.a_scale, p.seg[i].scale, seg[i].dst,
+                                                                       seg[i].ld_dst, (int) epi);
+        ck("finish");
+    }
+}
+#endif  // BASALT_ADA
+
 }  // namespace
 
 size_t plane_bytes(int64_t rows, int64_t cols) { return scale_off(rows, cols) + (size_t) rows * sizeof(float); }
@@ -751,6 +1040,49 @@ Plan plan_of(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64
     // a short K (a few stages a tile) over many waves: persistent CTAs, each tile's stores under the next tile's loads
     return {Big::BT, Big::BR, 1, {}, t_big > sms};
 }
+#if BASALT_ADA
+// gemm_segmented's schedule on sm_89: the Ada tile (32, 64 or 128 tokens by 128 rows) and K split with the least
+// estimated time, from a cost model fitted on an RTX 4090 (us; a k tile is 128 columns): a CTA alone on its SM takes
+// a1 a k tile plus b1 (the launch included); past one CTA an SM, every `slots` CTAs an SM make a wave of a a k tile plus
+// b, plus the launch; a K split adds the pass that adds its int32 sums (their bytes written and read: ~4 TB/s while
+// they stay in the 72 MB L2, ~0.9 TB/s past it, plus a launch). No stream-K or persistent CTAs: the ring already runs on across a CTA's pieces, and neither paid on
+// the 4090. The bits are the same on every route (exact int32 sums).
+Plan ada_plan_of(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64_t rows, size_t ws_bytes) {
+    struct Cost {
+        int bt, slots;
+        double a, b, a1, b1;
+    };
+    static constexpr Cost costs[] = {{AdaMid::BT, AdaMid::MINB, 1.87, 5.5, 1.54, 4.2},
+                                     {AdaSmall::BT, AdaSmall::MINB, 1.28, 2.4, 0.86, 3.6},
+                                     {AdaTiny::BT, AdaTiny::MINB, 1.57, 1.8, 0.73, 3.7}};
+    const int64_t sms = sm_count(), k_tiles = w_cols / BK;
+    int64_t row_tiles = 0;
+    for (int i = 0; i < nseg; ++i) row_tiles += (seg[i].rows + 127) / 128;
+    Plan best_plan;
+    double best = 1e30;
+    for (const Cost& c : costs) {
+        const int64_t tiles = row_tiles * ((tokens + c.bt - 1) / c.bt);
+        for (int s = 1; s <= 16; s *= 2) {
+            if (k_tiles % s != 0) break;
+            if (s > 1 && (ws_bytes == 0 || (size_t) s * (size_t) tokens * (size_t) rows * 4 > ws_bytes)) break;
+            const int64_t ctas = tiles * s;
+            const double kn = (double) (k_tiles / s);
+            double t = ctas <= sms ? kn * c.a1 + c.b1
+                                   : (double) ((ctas + sms * c.slots - 1) / (sms * c.slots)) * (kn * c.a + c.b) + 3.0;
+            if (s > 1) {   // the sums written and read: from L2 while they fit in about half of it
+                const double bytes = 8.0 * (double) s * (double) tokens * (double) rows;
+                t += 2.5 + bytes / (bytes <= 64e6 ? 4.0e6 : 0.9e6);
+            }
+            if (s > 1) t *= 1.05;   // a split must win by more than the model's error
+            if (t < best) {
+                best = t;
+                best_plan = Plan{c.bt, 128, s};
+            }
+        }
+    }
+    return best_plan;
+}
+#endif
 }  // namespace
 
 Route route(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, Epilogue epi, size_t ws_bytes) {
@@ -758,7 +1090,11 @@ Route route(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, Epilog
     if (tokens <= kGemvMaxT) return r;
     int64_t rows = 0;
     check(seg, nseg, w_cols, tokens, rows);
+#if BASALT_ADA
+    const Plan pl = ada_plan_of(seg, nseg, w_cols, tokens, rows, ws_bytes);
+#else
     const Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, ws_bytes);
+#endif
     r.bt = pl.bt;
     r.br = pl.br;
     r.splits = pl.splits;
@@ -781,6 +1117,15 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     check(seg, nseg, w_cols, tokens, rows);
     const cudaStream_t st = (cudaStream_t) stream;
     int* part = static_cast<int*>(ws);
+#if BASALT_ADA
+    {
+        const Plan ap = ada_plan_of(seg, nseg, w_cols, tokens, rows, part != nullptr ? ws_bytes : 0);
+        int* ap_part = ap.splits > 1 ? part : nullptr;
+        if (ap.bt == AdaTiny::BT) return ada_launch<AdaTiny>(seg, nseg, w_cols, act, tokens, epi, st, ap.splits, ap_part);
+        if (ap.bt == AdaSmall::BT) return ada_launch<AdaSmall>(seg, nseg, w_cols, act, tokens, epi, st, ap.splits, ap_part);
+        return ada_launch<AdaMid>(seg, nseg, w_cols, act, tokens, epi, st, ap.splits, ap_part);
+    }
+#endif
     Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, part != nullptr ? ws_bytes : 0);
     if (pl.sk.ctas > 0) {
         pl.sk.sums = part;

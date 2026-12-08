@@ -501,6 +501,11 @@ void launch_dependent_smem(void (*kernel)(KArgs...), dim3 grid, size_t smem, cud
     cfg.stream = s;
     cfg.attrs = at;
     cfg.numAttrs = 1;
+#if BASALT_CUDA_CC == 89
+    // BASALT_ADA (this header is included inside a namespace, so it reads the build's definition, not cuda_cc.hpp): no
+    // programmatic dependent launch below sm_90, a plain launch
+    cfg.numAttrs = 0;
+#endif
     (void) cudaLaunchKernelEx(&cfg, kernel, args...);   // an error stays for the caller's check
 }
 

@@ -39,6 +39,7 @@
 #include <random>
 #include <string>
 #include <vector>
+#include "basalt/core/cuda_cc.hpp"
 
 namespace K = basalt::kernels;
 
@@ -425,6 +426,11 @@ static int a3b_parity() {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+#if BASALT_ADA
+    (void) argc; (void) argv;
+    std::printf("mid_chain_parity: the mid chain is TMA (sm_90+), off on sm_89 (Ada port); skipped\n");
+    return 77;
+#endif
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--a3b-bench") == 0) return a3b_bench();
     for (int i = 1; i < argc; ++i)

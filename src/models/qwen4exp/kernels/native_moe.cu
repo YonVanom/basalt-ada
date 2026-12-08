@@ -23,6 +23,7 @@
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/diag.hpp"
 #include <cuda_runtime.h>
 #include <cstddef>
@@ -276,6 +277,9 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
         cfg.stream = static_cast<cudaStream_t>(stream);
         cfg.attrs = at;
         cfg.numAttrs = dep ? 1 : 0;
+#if BASALT_ADA
+        cfg.numAttrs = 0;   // no programmatic dependent launch below sm_90: a plain launch (the kernel's waits compile out)
+#endif
         const int ki = int(k);
         const volatile uint32_t* none = nullptr;
         unsigned* nseen = nullptr;

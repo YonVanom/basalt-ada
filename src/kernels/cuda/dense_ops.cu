@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdlib>
 #include "basalt/log.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -403,6 +404,9 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
     gdn_gating_proj_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
                            const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta, int64_t T,
                            int64_t K) {
+#if BASALT_ADA_DEVICE
+    __trap();   // thread-block clusters: sm_90+. gdn_gating_proj refuses sm_89 before launching this
+#else
     namespace cg = cooperative_groups;
     constexpr int GP_LD = 2 * GP_HV + 8, GP_NF = 2 * GP_HV / 8;
     __shared__ __align__(16) float part[GP_TT * GP_LD];
@@ -504,6 +508,7 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
         beta[t * GP_HV + h] = 1.0f / (1.0f + __expf(-b));
     }
     cluster.sync();   // no block leaves while another still reads its partial sums
+#endif
 }
 
 // Block (row t, head j): j < n_head a query head, else a key/value head; one thread per head dim.
@@ -1050,6 +1055,11 @@ void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N
 void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
+#if BASALT_ADA
+    // a cluster of GP_S blocks over K (sm_90+); only src/dense/forward.cpp calls it, and the Ada port builds qwen4exp only
+    basalt::log::error("basalt", "gdn_gating_proj: thread-block clusters, not available on sm_89");
+    std::exit(1);
+#endif
     if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
@@ -1062,6 +1072,11 @@ void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, cons
 void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
+#if BASALT_ADA
+    // a cluster of GP_S blocks over K (sm_90+); only src/dense/forward.cpp calls it, and the Ada port builds qwen4exp only
+    basalt::log::error("basalt", "gdn_gating_proj: thread-block clusters, not available on sm_89");
+    std::exit(1);
+#endif
     if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);

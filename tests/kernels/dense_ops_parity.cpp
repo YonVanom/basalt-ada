@@ -17,6 +17,7 @@
 #include <cstring>
 #include <random>
 #include <vector>
+#include "basalt/core/cuda_cc.hpp"
 
 namespace {
 
@@ -179,6 +180,11 @@ int main() {
             }
         report("bf16_rows_dot", y, want, 3e-4);   // tf32 tensor cores: two-term x, but the mma accumulates below fp32
     }
+#if BASALT_ADA
+    // sm_89 (Ada port): gdn_gating_proj is a thread-block cluster kernel (sm_90+) the dense forward alone calls; it
+    // refuses the card, so its case is skipped
+    std::printf("gdn_gating_proj       skipped: thread-block clusters, not on sm_89\n");
+#else
     {   // gdn_gating_proj against bf16_rows_dot + gdn_gates and a double reference, a 2,048-row chunk and a ragged one
         const int HV = 48, N = 2 * HV;
         std::vector<uint16_t> w((size_t) N * H);
@@ -243,6 +249,7 @@ int main() {
             }
         }
     }
+#endif
     {   // dyn_conv2: base + dynamic two-tap convolution along the block, 16-channel groups
         const int G = 16, groups = H / G, LD = 4 * groups;
         auto x = randn((size_t) T * H), dyn = randn((size_t) T * LD, 0.3f), base = randn(2 * (size_t) H, 0.5f);
