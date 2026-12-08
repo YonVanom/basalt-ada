@@ -381,6 +381,10 @@ __global__ void __launch_bounds__(PT) merge_kernel(const int32_t* __restrict__ s
 constexpr int kItemsFew = (7 * KMAX + PT - 1) / PT;      // a last merge of up to 7 lists
 constexpr int kItemsFan = (FAN * KMAX + PT - 1) / PT;
 
+#if BASALT_CUDA_CC == 89
+#include "qsa_topk_part_ada.inc"
+#endif
+
 }  // namespace
 
 uint64_t qsa_block_topk_part_scratch_bytes(int64_t nq, int64_t max_blocks) {
@@ -428,5 +432,26 @@ bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, 
     }
     return true;
 }
+
+#if BASALT_CUDA_CC == 89
+bool qsa_block_topk_groups(const float* scores, const uint32_t* groups, const int32_t* steps, int64_t nq,
+                           int64_t stride, int64_t cap, const QsaShapes& s, int32_t* ids, void* stream,
+                           int64_t active_blocks) {
+    if (nq <= 0) return true;
+    const int64_t reach = active_blocks > 0 && active_blocks < stride ? active_blocks : stride;
+    if (s.idx_block != RB || s.idx_top_k != 2048 || cap < qsa_selection_width(kTopkMaxCells, s) || stride <= 0 ||
+        stride % 64 != 0 || groups == nullptr || (reach + 63) / 64 > GCAP || nq > 0x7fffffff)
+        return false;
+    const uint32_t* g8 = groups;
+    const uint32_t* g64 = groups + nq * (stride / 8);
+    group_select_kernel<<<(unsigned) nq, PT, 0, (cudaStream_t) stream>>>(scores, g8, g64, steps, stride, cap, ids);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "qsa_block_topk_groups: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+}
+#endif
 
 }  // namespace basalt::kernels
