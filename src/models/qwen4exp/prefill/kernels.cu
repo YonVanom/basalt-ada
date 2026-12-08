@@ -22,6 +22,12 @@
 #include "basalt/prefill/moe_fp4.hpp"
 
 #include "basalt/models/qwen4exp/shape.hpp"
+#include "basalt/core/cuda_cc.hpp"
+#if BASALT_ADA
+// sm_89: the plain e4m3 MMA drops products far below its block's largest (measured, docs/ada-port/STATUS-fp8.md), so
+// gr_up_mix_q's FP8 products go through fp8_tma's exact f16 form (kernels_body.inc, uq_mma)
+#include "basalt/kernels/fp8_tma/common.cuh"
+#endif
 
 namespace basalt::prefill {
 using models::qwen4exp::kFlash;
