@@ -23,6 +23,7 @@
 //
 //     build/hc_fp8_mix_ref_parity [--bench] [--reps N] [--dump FILE | --compare FILE]
 #include "../../../../src/models/qwen4exp/kernels/hc_fp8_mix_internal.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
@@ -522,10 +523,18 @@ int main_(int argc, char** argv) {
     }
     int n = 0;
     cudaDeviceProp prop{};
+#if BASALT_ADA
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0 || cudaGetDeviceProperties(&prop, 0) != cudaSuccess ||
+        !basalt::core::cuda_cc_is_ours(prop.major, prop.minor)) {
+        std::printf("hc_fp8_mix_ref_parity: no sm_89 device\n");
+        return 77;
+    }
+#else
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0 || cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.major != 12) {
         std::printf("hc_fp8_mix_ref_parity: no sm_120 device\n");
         return 77;
     }
+#endif
     e4m3_init();
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);

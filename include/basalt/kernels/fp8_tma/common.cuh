@@ -5,6 +5,7 @@
 // src/core/pdl.cuh, src/ops/common/host/launch.h.
 #pragma once
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/log.hpp"
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -114,11 +115,71 @@ __device__ __forceinline__ void mma_bf16(float& c0, float& c1, float& c2, float&
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+#if BASALT_ADA_DEVICE
+// Ada (sm_89) has no block-scaled MMA; with unit scales the Blackwell form is the plain E4M3 product of a 32-wide k block
+// in FP32. sm_89's own mma.sync m16n8k32 e4m3 does not give that: measured on the 4090, it drops every product more than
+// 2^13 below the largest one of the block (and every product more than 2^13 below a chained accumulator), while the
+// f16 form keeps them. So the E4M3 codes become f16 (exact: E4M3 is a subset of f16) and the block is two
+// mma.sync m16n8k16 f16 products from a zero accumulator, its FP32 partial then added to the caller's sums
+// (CONTRACT.md section 4). The fragments are the e4m3 ones: a thread's A and B bytes k 4q..4q+3 (and 16 + 4q..) become
+// the f16 MMA's k 2q, 2q + 1, 8 + 2q, 8 + 2q + 1 of the first (second) half, the same permutation of k for A and B, so
+// the two MMAs take exactly the block's 32 products.
+
+/// two E4M3 codes (the low byte the lower half) as f16x2, exactly
+__device__ __forceinline__ unsigned ada_e4m3x2_f16x2(unsigned packed) {
+    unsigned h;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"(static_cast<unsigned short>(packed)));
+    return h;
+}
+/// an m16n8k32 e4m3 A fragment (a0..a3) as the two f16 halves' A fragments (h[0..3] the first, h[4..7] the second)
+__device__ __forceinline__ void ada_e4m3_a_f16(const unsigned (&a)[4], unsigned (&h)[8]) {
+    h[0] = ada_e4m3x2_f16x2(a[0]);
+    h[1] = ada_e4m3x2_f16x2(a[1]);
+    h[2] = ada_e4m3x2_f16x2(a[0] >> 16);
+    h[3] = ada_e4m3x2_f16x2(a[1] >> 16);
+    h[4] = ada_e4m3x2_f16x2(a[2]);
+    h[5] = ada_e4m3x2_f16x2(a[3]);
+    h[6] = ada_e4m3x2_f16x2(a[2] >> 16);
+    h[7] = ada_e4m3x2_f16x2(a[3] >> 16);
+}
+/// an m16n8k32 e4m3 B fragment (b0, b1) as the two f16 halves' B fragments (h[0..1] the first, h[2..3] the second)
+__device__ __forceinline__ void ada_e4m3_b_f16(unsigned b0, unsigned b1, unsigned (&h)[4]) {
+    h[0] = ada_e4m3x2_f16x2(b0);
+    h[1] = ada_e4m3x2_f16x2(b0 >> 16);
+    h[2] = ada_e4m3x2_f16x2(b1);
+    h[3] = ada_e4m3x2_f16x2(b1 >> 16);
+}
+/// c += the k block's E4M3 product, from its f16 fragments: the two halves from zero, then the FP32 partial
+__device__ __forceinline__ void ada_mma_k32_f16(float& c0, float& c1, float& c2, float& c3, const unsigned (&a)[8],
+                                                const unsigned (&b)[4]) {
+    float d0, d1, d2, d3;
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                 : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "f"(0.0F));
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                 : "r"(a[4]), "r"(a[5]), "r"(a[6]), "r"(a[7]), "r"(b[2]), "r"(b[3]));
+    c0 += d0;
+    c1 += d1;
+    c2 += d2;
+    c3 += d3;
+}
+#endif
+
 // On RTX 5090, block-scaled FP8 avoids the plain form's half-rate FP32 accumulation.
 // UE8M0 0x7f is exactly 1: preserve the raw E4M3 dot product and keep the callers'
 // existing row scales in FP32 after the MMA. No operand repacking is needed.
 __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1,
                                              unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+#if BASALT_ADA_DEVICE
+    // the k block on f16 fragments (ada_mma_k32_f16 above)
+    unsigned ah[8], bh[4];
+    ada_e4m3_a_f16({a0, a1, a2, a3}, ah);
+    ada_e4m3_b_f16(b0, b1, bh);
+    ada_mma_k32_f16(c0, c1, c2, c3, ah, bh);
+#else
     constexpr unsigned kUnitScale8 = 0x7Fu;
     constexpr unsigned short kScaleBlockId = 0;
     constexpr unsigned short kScaleThreadId = 0;
@@ -129,6 +190,7 @@ __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, fl
                  : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(kUnitScale8), "h"(kScaleBlockId),
                    "h"(kScaleThreadId), "r"(kUnitScale8), "h"(kScaleBlockId), "h"(kScaleThreadId));
+#endif
 }
 
 // ---- pipeline -----------------------------------------------------------------------------------------------------
@@ -170,10 +232,17 @@ __device__ __forceinline__ void cp_wait() {
 }
 
 __device__ __forceinline__ void cta_mbarrier_init(std::uint64_t* barrier, std::uint32_t arrivals) {
+#if BASALT_ADA_DEVICE
+    __trap();   // sm_90+ only: no Ada kernel reaches it
+#else
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" : : "r"(smem_addr(barrier)), "r"(arrivals) : "memory");
+#endif
 }
 
 __device__ __forceinline__ void cta_mbarrier_wait(std::uint64_t* barrier, std::uint32_t phase) {
+#if BASALT_ADA_DEVICE
+    __trap();   // sm_90+ only: no Ada kernel reaches it
+#else
     constexpr std::uint32_t kSuspendTicks = 0x989680;
     asm volatile("{\n"
                  ".reg .pred done;\n"
@@ -186,37 +255,58 @@ __device__ __forceinline__ void cta_mbarrier_wait(std::uint64_t* barrier, std::u
                  :
                  : "r"(smem_addr(barrier)), "r"(phase), "r"(kSuspendTicks)
                  : "memory");
+#endif
 }
 
 __device__ __forceinline__ void cta_mbarrier_arrive(std::uint64_t* barrier) {
+#if BASALT_ADA_DEVICE
+    __trap();   // sm_90+ only: no Ada kernel reaches it
+#else
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" : : "r"(smem_addr(barrier)) : "memory");
+#endif
 }
 
 __device__ __forceinline__ void cta_mbarrier_arrive_expect_tx(std::uint64_t* barrier, std::uint32_t bytes) {
+#if BASALT_ADA_DEVICE
+    __trap();   // sm_90+ only: no Ada kernel reaches it
+#else
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                  :
                  : "r"(smem_addr(barrier)), "r"(bytes)
                  : "memory");
+#endif
 }
 
 // A consumer's generic-proxy reads of a stage, ordered before the producer's async-proxy refill of it: the empty arrive
 // alone orders them only against generic writes, so a late shared read could see the next tile.
 __device__ __forceinline__ void cta_fence_reads_before_refill() {
+#if BASALT_ADA_DEVICE
+    __trap();   // sm_90+ only: no Ada kernel reaches it
+#else
     asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
+#endif
 }
 
 __device__ __forceinline__ void cta_mbarrier_fence_init() {
+#if BASALT_ADA_DEVICE
+    __trap();   // sm_90+ only: no Ada kernel reaches it
+#else
     asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
+#endif
 }
 
 // The caller owns tensor-map geometry, shared layout, and mbarrier transaction accounting.
 __device__ __forceinline__ void tma_load_2d(void* destination, const CUtensorMap* map, int c0, int c1,
                                             std::uint64_t* barrier) {
+#if BASALT_ADA_DEVICE
+    __trap();   // sm_90+ only: no Ada kernel reaches it
+#else
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
                  "[%0], [%1, {%2, %3}], [%4];"
                  :
                  : "r"(smem_addr(destination)), "l"(map), "r"(c0), "r"(c1), "r"(smem_addr(barrier))
                  : "memory");
+#endif
 }
 
 // ---- reductions ---------------------------------------------------------------------------------------------------
@@ -304,7 +394,7 @@ __device__ __forceinline__ float2 bf16x2_bits_to_float2(std::uint32_t bits) {
 }
 
 __device__ __forceinline__ unsigned fp8_e4m3x2_to_bf16x2_bits(unsigned packed) {
-#if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)
+#if (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)) && !BASALT_ADA_DEVICE
     unsigned result;
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(result) : "h"(static_cast<std::uint16_t>(packed)));
     return result;
@@ -351,15 +441,30 @@ template <class... KernelArgs, class... CallArgs>
     config.stream = launch.stream;
     config.attrs = &attribute;
     config.numAttrs = 1;
+#if BASALT_ADA
+    config.numAttrs = 0;   // sm_89 has no programmatic dependent launch: a plain launch in stream order
+#endif
     return cudaLaunchKernelEx(&config, kernel, std::forward<CallArgs>(args)...);
 }
 
 // Every producer CTA must call this at least once or exit. This enables dependent scheduling but does not make
 // producer writes visible to the consumer.
-__device__ __forceinline__ void trigger_dependents() { cudaTriggerProgrammaticLaunchCompletion(); }
+__device__ __forceinline__ void trigger_dependents() {
+#if BASALT_ADA_DEVICE
+    // sm_89: no griddepcontrol; launch_dependent launches plainly there, so there is nothing to signal
+#else
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
 
 // Call on every consumer control path before its first access to producer-dependent data.
-__device__ __forceinline__ void wait_for_dependencies() { cudaGridDependencySynchronize(); }
+__device__ __forceinline__ void wait_for_dependencies() {
+#if BASALT_ADA_DEVICE
+    // sm_89: launched in plain stream order, so the producers have completed
+#else
+    cudaGridDependencySynchronize();
+#endif
+}
 
 // ---- host launch helpers ------------------------------------------------------------------------------------------
 

@@ -9,6 +9,7 @@
 //     build/hc_fused_parity [iters] [T min] [T max] [--tol] [--check-only] [--stress N]
 //
 // --tol prints every case's differences against the plain kernels, not only the failing ones.
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
@@ -67,6 +68,12 @@ int main(int argc, char** argv) {
     }
     const int iters = pos.size() > 0 ? std::atoi(pos[0].c_str()) : 200;
     const int t_lo = pos.size() > 1 ? std::atoi(pos[1].c_str()) : 1, t_hi = pos.size() > 2 ? std::atoi(pos[2].c_str()) : 8;
+#if BASALT_ADA
+    if (!K::hc_fused_supported()) {   // its kernels need TMA and mbarriers: the read is off on sm_89 (Ada)
+        std::printf("hc_fused_parity: the fused read is off on sm_89 (Ada) builds, skipped\n");
+        return 77;
+    }
+#endif
     if (!K::hc_fused_supported()) {
         std::printf("hc_fused_parity: the fused read does not run on this device\n");
         return 1;
