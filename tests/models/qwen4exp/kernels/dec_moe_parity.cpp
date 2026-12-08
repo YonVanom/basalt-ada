@@ -22,6 +22,7 @@
 // --bench adds: the VRAM share's grouped call (us, GB/s of expert bytes), and per ring on CUDA0 the route + wait
 // with and without peer entries, alone and behind the VRAM call (what CUDA0 waits for the peer).
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/core/cuda_cc.hpp"   // BASALT_ADA: no dec_moe_vram checks on sm_89
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
@@ -1407,6 +1408,13 @@ int main(int argc, char** argv) {
                 ck(cudaMemcpy(d_plan, &P, sizeof P, cudaMemcpyHostToDevice), "plan back");   // the checks below read it
             }
 
+#if BASALT_ADA
+            // dec_moe_vram (the fused VRAM pair kernels) has no TMA path on sm_89 and its cooperative pair kernels do not
+            // fit an sm_89 SM for these formats (it refuses them); the Ada engine never calls it (decode/verify
+            // expert_resources.cpp sets d->vram = -1), so only the glue and grouped checks above run here
+            if (peer_ok && T <= K::kVerifyDmMaxT)
+                std::printf("  fused VRAM and VRAM kinds 1..3 T=%d: SKIPPED on sm_89 (dec_moe_vram is not used by an Ada build)\n", T);
+#else
             // the fused VRAM call vs native_expert_grouped (d_parts2 holds the grouped rows); its shared rows hold
             // kDmMaxEnt entries a group, the most a peer window routes (--a3b windows of 16 rows are CUDA0-only)
             if (peer_ok && T <= K::kVerifyDmMaxT) {
@@ -1432,6 +1440,7 @@ int main(int argc, char** argv) {
                 }
                 cudaFree(d_p3);
             }
+#endif
             if (bench && T == 3 && peer_ok) {
                 // eight copies of the blobs (past the L2), the route kernel pointing each call at the next one
                 uint8_t* big = dmal<uint8_t>(8 * blobs.size());
