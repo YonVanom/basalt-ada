@@ -19,6 +19,13 @@
 #else
 #define BASALT_ADA 0
 #endif
+/// BASALT_ADA_DEVICE: device code being compiled for a target without the sm_90+ features (true in an Ada build, and in
+/// the PEER_ADA sm_89 pass of a Blackwell build). Host passes see 0.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+#define BASALT_ADA_DEVICE 1
+#else
+#define BASALT_ADA_DEVICE 0
+#endif
 
 namespace basalt::core {
 
