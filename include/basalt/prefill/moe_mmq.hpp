@@ -63,6 +63,13 @@ struct Product {
     int64_t opt_rows = 0;
     /// Optional device array of `n` weight matrix pointers (one per expert); when set, overrides `w` + `expert_bytes`.
     const void* const* w_ptrs = nullptr;
+#if BASALT_CUDA_CC == 89
+    /// Ada port (WS-MOE), only where ada_rows() allows it: activation row r is row y_rows[r] (device) of `xq`, which then
+    /// holds y_rows_total rows (`quantize`d in that order); `total_rows` still counts the product's rows.  The same
+    /// bits as `xq` quantized with those ids.
+    const int32_t* y_rows = nullptr;
+    int64_t y_rows_total = 0;
+#endif
 };
 
 /// Optional per-expert NVFP4 FP32 scale tails {s_gate, s_up, s_down, 0} for `swiglu_clamped_quantize`.
@@ -84,6 +91,20 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
 /// kernels loaded, their shared memory limit raised): done at a tile's first launch, that waits for the copies queued on
 /// the card.
 void load(int ggml_type, int64_t w_rows);
+
+#if BASALT_CUDA_CC == 89
+/// Ada port (WS-MOE): the NVFP4 products launch the sm_89 kernel (true, the default unless the environment sets
+/// BASALT_ADA_MMQ=0) or llama.cpp's mul_mat_q (false).  Both give the same bits; the switch is for A/B tests and
+/// the end-to-end gates.
+void ada_kernels(bool on);
+/// Which of the two the next NVFP4 product launches.
+bool ada_kernels_on();
+/// How many products the sm_89 kernel has run so far.
+unsigned long long ada_kernel_launches();
+/// Whether a product of `ggml_type` weights [w_rows, w_cols] with activations at `xq` may set Product::y_rows: the sm_89
+/// kernel is on and takes it (NVFP4, w_rows a multiple of 128, w_cols of 256, xq 16-byte aligned).
+bool ada_rows(int ggml_type, int64_t w_rows, int64_t w_cols, const void* xq);
+#endif
 
 /// The launch context (llama.cpp's MMQ keeps a small scratch pool for its stream-k fixup).  One per prompt path.
 class Context {

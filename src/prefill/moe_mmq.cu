@@ -184,6 +184,20 @@ void with_type(ggml_type t, F&& f) {
 
 bool built() { return true; }
 
+#if BASALT_CUDA_CC == 89
+void ada_kernels(bool on) { mmq_ada_set(on); }   // Ada port (WS-MOE)
+bool ada_kernels_on() { return mmq_ada_on(); }
+unsigned long long ada_kernel_launches() { return mmq_ada_launches(); }
+bool ada_rows(int t, int64_t w_rows, int64_t w_cols, const void* xq) {
+    if (t != GGML_TYPE_NVFP4 || !mmq_ada_on() || w_rows <= 0 || w_cols <= 0) return false;
+    mmq_args a = {};
+    a.type_x = (ggml_type) t; a.y = (const int*) xq; a.ncols_x = w_cols; a.nrows_x = w_rows;
+    a.ids_dst = (const int32_t*) xq; a.expert_bounds = (const int32_t*) xq;   // non-null: the MoE form
+    a.nchannels_x = a.nchannels_y = 1; a.nsamples_x = a.nsamples_y = 1; a.ncols_max = a.ncols_opt = 1;
+    return mul_mat_q_nvfp4_rows_fit(a);
+}
+#endif
+
 bool supported(int t) {
     switch ((ggml_type) t) {
         case GGML_TYPE_Q2_0:
@@ -282,6 +296,13 @@ void Context::run(const Product& p, void* stream) {
                         p.max_rows, opt, (const char* const*) p.w_ptrs};
     auto& ctx = *(ggml_backend_cuda_context*) ctx_;
     const cudaStream_t s = (cudaStream_t) stream;
+#if BASALT_CUDA_CC == 89
+    if (p.y_rows != nullptr) {   // Ada port (WS-MOE): the activation rows through a table (ada_rows)
+        mul_mat_q_nvfp4_rows(ctx, a, p.y_rows, p.y_rows_total, s);
+        ck(cudaGetLastError(), "mul_mat_q");
+        return;
+    }
+#endif
     with_type(t, [&](auto c) { mul_mat_q_case<decltype(c)::value>(ctx, a, s); });
     ck(cudaGetLastError(), "mul_mat_q");
 }
