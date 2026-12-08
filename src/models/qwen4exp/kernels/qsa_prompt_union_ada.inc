@@ -33,7 +33,7 @@ struct SplitAdaSmem {
     union {
         struct {
             SplitAdaWarp w[8];
-            float xch[2][8][32 * 4];   // the partial logits a D warp hands its partner, by stage parity
+            float xch[8][32 * 4];   // the partial logits a D warp hands its partner
         } p;
         alignas(16) uint16_t queries[UHEADS * 256];
         struct {
@@ -41,8 +41,13 @@ struct SplitAdaSmem {
             float mxs[4 * UHEADS], sums[4 * UHEADS];
         } fin;
     };
+    int rows[4 * 513];   // the query's cells' rows (the selection's widest is 4 * 513 cells)
+    float red[8];        // the int8 rows' block amax
+    int last;            // this CTA is its row's last
 };
-// two CTAs an SM (100 KiB of shared memory an SM, 1 KiB of it reserved per CTA)
+// two CTAs an SM (100 KiB of shared memory an SM, 1 KiB of it reserved per CTA). The kernel has no static shared
+// memory: a static variable puts the dynamic block at an offset that is not a multiple of 128 bytes, which on the 4090
+// halves the cp.async fill rate of the 128-byte half rows (measured: 7.7 -> 15.6 ms a 16k chunk of loads alone).
 static_assert(sizeof(SplitAdaSmem) + 64 <= 50176, "split-D (Ada) shared memory past two CTAs an SM");
 
 __device__ __forceinline__ unsigned ld_u16(unsigned addr) {
@@ -81,7 +86,7 @@ __global__ void __launch_bounds__(256, 2)
     constexpr int N = 64;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     S& s = *reinterpret_cast<S*>(smem_raw);
-    const int qi = blockIdx.x, head = blockIdx.z;
+    const int qi = (int) blockIdx.x / n_kv_heads, head = (int) blockIdx.x % n_kv_heads;   // the KV heads of a query side by side
     if (tiles[qi / UQ].count != UFALLBACK) return;
     const int end = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
     if (end <= 0) return;
@@ -90,6 +95,12 @@ __global__ void __launch_bounds__(256, 2)
     const int seq = warp >> 1, slice = warp & 1;
     const int n_head = n_kv_heads * UHEADS;
 
+    // every row the query reads, once: the cells, then the page table (dependent loads), for all its keys at the start
+    // instead of a stage ahead, where a loaded L2's latency held up the next stage's loads
+    for (int i = t; i < end; i += 256) {
+        const int cell = __ldg(my + i);
+        s.rows[i] = (__ldg(p.page_table + cell / page_size) * n_kv_heads + head) * page_size + (cell % page_size);
+    }
     // the queries as split_d stages them, then this warp's B fragments
     for (int i = t; i < UHEADS * 32; i += 256) {
         const int h = i / 32, d = (i % 32) * 8;
@@ -124,14 +135,10 @@ __global__ void __launch_bounds__(256, 2)
         }
     };
     const int first_key = seq * 16;
-    constexpr int kNoCell = -2147483647 - 1;
-    const auto load_cell = [&](int start) {
+    // the row of key lane % 16 of the stage at `start` (-1 past the selection)
+    const auto row_of = [&](int start) {
         const int key = start + first_key + (lane & 15);
-        return key < end ? __ldg(my + key) : kNoCell;
-    };
-    const auto load_page = [&](int cell) { return cell != kNoCell ? __ldg(p.page_table + cell / page_size) : 0; };
-    const auto make_row = [&](int cell, int page) {
-        return cell != kNoCell ? (page * n_kv_heads + head) * page_size + (cell % page_size) : -1;
+        return key < end ? s.rows[key] : -1;
     };
     SplitAdaWarp& wm = s.p.w[warp];
     const unsigned kbase = saddr(wm.k), vbase = saddr(wm.v), ksb = saddr(wm.ks), vsb = saddr(wm.vs);
@@ -161,19 +168,14 @@ __global__ void __launch_bounds__(256, 2)
     float mx[2] = {-INFINITY, -INFINITY}, smx[2] = {0.0f, 0.0f}, sum[2] = {0.0f, 0.0f};
     constexpr float scale = 1.4426950408889634f / 16.0f;
 
-    int cell0 = load_cell(0);
-    int rows = make_row(cell0, load_page(cell0));
+    const int rows = row_of(0);
     stage(true, rows);
     cp_commit();
     stage(false, rows);
     cp_commit();
-    int a_cell = load_cell(N);
-    int a_page = load_page(a_cell);
-    int c2 = load_cell(2 * N);
-    int parity = 0;
-    for (int start = 0; start < end; start += N, parity ^= 1) {
+    for (int start = 0; start < end; start += N) {
         const bool more = start + N < end;
-        const int next = more ? make_row(a_cell, a_page) : -1;
+        const int next = more ? row_of(start + N) : -1;
         cp_wait1();   // K arrived (V may still be in flight)
         __syncwarp();
         float score[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -206,22 +208,18 @@ __global__ void __launch_bounds__(256, 2)
         __syncwarp();   // every lane is done with the K codes
         if (more) stage(true, next);
         cp_commit();
-        // the partial logits to the partner, by stage parity (the partner read the other parity's before the last sync)
-        *reinterpret_cast<float4*>(&s.p.xch[parity][warp][lane * 4]) = make_float4(score[0], score[1], score[2], score[3]);
+        // the partial logits to the partner (the first sync: the partner has read the last stage's)
+        pair_sync();
+        *reinterpret_cast<float4*>(&s.p.xch[warp][lane * 4]) = make_float4(score[0], score[1], score[2], score[3]);
         pair_sync();
         {
-            const float4 x = *reinterpret_cast<const float4*>(&s.p.xch[parity][warp ^ 1][lane * 4]);
+            const float4 x = *reinterpret_cast<const float4*>(&s.p.xch[warp ^ 1][lane * 4]);
             // addition is commutative: both D warps hold the same logits (split_d's own sum)
             score[0] += x.x; score[1] += x.y; score[2] += x.z; score[3] += x.w;
         }
 #pragma unroll
         for (int j = 0; j < 4; ++j)
             if (start + first_key + gid + (j / 2) * 8 >= end) score[j] = -INFINITY;
-        if (more) {
-            a_cell = c2;
-            a_page = load_page(a_cell);
-            c2 = load_cell(start + 3 * N);
-        }
         float m[2] = {fmaxf(score[0], score[2]), fmaxf(score[1], score[3])};
         float alpha[2];
 #pragma unroll
@@ -362,10 +360,15 @@ __global__ void __launch_bounds__(256, 2)
     }
     if constexpr (GATE) {
         if (rq.codes == nullptr) return;
-        __shared__ float red[8];
-        pmax = basalt::prefill::i8::block_amax<256>(pmax, red);
+        pmax = basalt::prefill::i8::block_amax<256>(pmax, s.red);
         if (t == 0) rq.pamax[(size_t) qi * n_kv_heads + head] = pmax;
-        if (!rowq_last(rq, qi, n_kv_heads)) return;
+        // rowq_last with the flag in the dynamic block
+        __threadfence();
+        __syncthreads();
+        if (t == 0) s.last = atomicAdd(rq.count + qi, 1) == n_kv_heads - 1;
+        __syncthreads();
+        if (!s.last) return;
+        __threadfence();
         rowq_emit(rq, o16, qi, n_kv_heads, t, 256);
     }
 }
@@ -387,11 +390,10 @@ bool split_ada_ready() {
     return true;
 }
 
-// BASALT_QSA_ADA_ATTN=new: split_ada_kernel; unset or old: the kernels as ported (split_d). Read at each call.
-// Until split_ada_kernel has passed qsa_union_ada_parity on the 4090 the default stays split_d.
+// BASALT_QSA_ADA_ATTN=old: the kernels as ported (split_d), for comparison; read at each call
 inline bool ada_attn_old() {
     const char* e = std::getenv("BASALT_QSA_ADA_ATTN");
-    return e == nullptr || e[0] != 'n';
+    return e != nullptr && e[0] == 'o';
 }
 
 // split_d's launch with the Ada kernel for INT8 KV (FP16 KV keeps split_d)
@@ -402,7 +404,7 @@ bool launch_split_ada(const void* q, const QsaAttnPools& pools, const int32_t* i
     if (!Q8 || ada_attn_old())
         return launch_split_d<Q8, GATE, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, qf, o16, rq, st);
     if (!split_ada_ready<GATE, BF>()) return false;
-    split_ada_kernel<GATE, BF><<<dim3((unsigned) n_q, 1, (unsigned) s.n_head_kv), 256, (int) sizeof(SplitAdaSmem), st>>>(
+    split_ada_kernel<GATE, BF><<<dim3((unsigned) (n_q * s.n_head_kv)), 256, (int) sizeof(SplitAdaSmem), st>>>(
         q, pools, ids, steps, (int) cap, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
     return true;
 }

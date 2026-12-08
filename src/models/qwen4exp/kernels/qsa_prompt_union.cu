@@ -959,7 +959,7 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
     bool ok;
     // the tiles within the cap walk their union; the wider ones take split-D, per query
 #if BASALT_CUDA_CC == 89
-    // Ada: split-D for INT8 KV may take split_ada_kernel (bit for bit split_d's results; BASALT_QSA_ADA_ATTN=new)
+    // Ada: split-D for INT8 KV is split_ada_kernel (bit for bit split_d's results; BASALT_QSA_ADA_ATTN=old: split_d)
     if (q8) ok = gate ? launch_attn<true, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
                             launch_split_ada<true, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
                       : launch_attn<true, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&

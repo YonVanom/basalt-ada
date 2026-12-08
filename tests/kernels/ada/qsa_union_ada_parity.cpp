@@ -231,7 +231,7 @@ int run(int64_t ctx, int64_t nq, bool allsplit) {
     }
     // 3. sub-batches: tiles of the same queries (offsets on the 8-query grid); with every tile split-D, any offset
     bool indep = true;
-    std::vector<std::pair<int64_t, int64_t>> subs = {{8, 64}, {nq - 16, 16}, {0, 8}, {nq / 2 / 8 * 8, 40}};
+    std::vector<std::pair<int64_t, int64_t>> subs = {{8, 64}, {(nq - 16) / 8 * 8, 24}, {0, 8}, {nq / 2 / 8 * 8, 40}};
     if (allsplit) {
         const std::vector<std::pair<int64_t, int64_t>> any = {{5, 37}, {1, 1}, {3, 1}, {17, 16}, {nq - 7, 7}, {nq - 1, 1}};
         subs.insert(subs.end(), any.begin(), any.end());
