@@ -6,6 +6,7 @@
 //     kernels read them; a pair's rows are bitwise the same alone and in windows of 8 to 128 rows.
 //   - router and top_k: a token's rows are bitwise the same in a window of 1, 8 and 12 rows and at any position in it.
 //   - a microbench line per kernel: microseconds per call, and the weight bytes the pairs read per second.
+#include "basalt/core/cuda_cc.hpp"   // BASALT_ADA: no tile kernels on sm_89
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
@@ -285,6 +286,12 @@ int main() {
     fails += variants_bad != 0;
 
     // ---- the tensor-core forms (W4A16, FP32 accumulation): against double precision, and a pair's rows the same at any width
+#if BASALT_ADA
+    // the tile kernels (xt::gate_up_tma / down_tma) are TMA + mbarrier and have no sm_89 body; an Ada build never runs
+    // them (gate_up_tile / down_tile refuse there)
+    std::printf("tile gate_up and down: SKIPPED on sm_89 (TMA tile kernels, no sm_89 body; the Ada engine does not use them)\n");
+    (void) ex;
+#else
     std::printf("tile gate_up and down (f16 activations, tensor cores):\n");
     {
         std::vector<unsigned long long> tb(E);
@@ -416,6 +423,7 @@ int main() {
         cudaFree(dtb); cudaFree(dgx); cudaFree(xh); cudaFree(th); cudaFree(ty); cudaFree(tptr); cudaFree(tst); cudaFree(tng);
         cudaFree(tdst); cudaFree(ttok);
     }
+#endif
 
     // ---- microbench: microseconds a call and the weight bytes the pairs read a second
     std::printf("microbench (RTX power limit as set on the card), per call:\n");
