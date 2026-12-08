@@ -2,6 +2,7 @@
 // product against a double reference on the same codes (a chunk whose rows are not a tile multiple), the Add epilogue,
 // each row the same whatever the chunk's length, and a segmented product against separate products.  --bench: TFLOP/s (random data) at the Qwen3.8-27B projection shapes,
 // 2048 rows, and the segmented products.  Exit 77 without a GPU.
+#include "basalt/core/cuda_cc.hpp"   // BASALT_ADA: the product refuses sm_89
 #include "basalt/prefill/fp8_gemm.hpp"
 
 #include <cuda_fp8.h>
@@ -55,6 +56,10 @@ void fill_x(float* d, size_t n, uint64_t seed) {
 int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
+#if BASALT_ADA
+    std::printf("fp8_gemm_test: SKIPPED on sm_89: the FP8 prompt product (TMA + block-scaled FP8 MMA) has no sm_89 kernel; no model an Ada build serves uses it\n");
+    return 77;
+#endif
     std::mt19937 rng(3);
     std::normal_distribution<float> nd;
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
