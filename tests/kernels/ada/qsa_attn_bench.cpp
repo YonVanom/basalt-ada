@@ -5,7 +5,10 @@
 // random codes and scales in pages of 4 cells, BF16 queries and gate halves, the o-projection's int8 plane bound (the
 // engine's call: qsa_prompt_attn_union_bf16, src/models/qwen4exp/prefill/qsa.cpp). Two parts, timed separately:
 //   select: qsa_block_scores_bf16 + qsa_block_topk_part over the chunk in windows of `win` queries (random indexer keys
-//           and queries: the chunk's selections are then nearly independent from one query to the next);
+//           and queries: the chunk's selections are then nearly independent from one query to the next), and in the
+//           same windows the WS-SEL path (qsa_pooled_bf16 once, then qsa_block_scores_bf16_groups +
+//           qsa_block_topk_groups a window), old and new alternating each rep, their ids compared. QSA_BENCH_WIN=n sets
+//           the window; BASALT_BENCH_K16=0 stages the new scorer's keys from FP32 (no BF16 copy);
 //   attn:   qsa_prompt_attn_union_bf16 on selections of a chosen shape:
 //             drift   the tail block, a recent window of 64 blocks, and 449 older blocks of which a fraction `drift`
 //                     (default 3%) is replaced from one query to the next (neighbours share most of their cells);
