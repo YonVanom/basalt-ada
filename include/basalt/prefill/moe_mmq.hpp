@@ -63,6 +63,13 @@ struct Product {
     int64_t opt_rows = 0;
     /// Optional device array of `n` weight matrix pointers (one per expert); when set, overrides `w` + `expert_bytes`.
     const void* const* w_ptrs = nullptr;
+#if BASALT_CUDA_CC == 89
+    /// Ada port (WS-MOE), only where ada_rows() allows it: activation row r is row y_rows[r] (device) of `xq`, which then
+    /// holds y_rows_total rows (`quantize`d in that order); `total_rows` still counts the product's rows.  The same
+    /// bits as `xq` quantized with those ids.
+    const int32_t* y_rows = nullptr;
+    int64_t y_rows_total = 0;
+#endif
 };
 
 /// Optional per-expert NVFP4 FP32 scale tails {s_gate, s_up, s_down, 0} for `swiglu_clamped_quantize`.
@@ -84,6 +91,20 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
 /// kernels loaded, their shared memory limit raised): done at a tile's first launch, that waits for the copies queued on
 /// the card.
 void load(int ggml_type, int64_t w_rows);
+
+#if BASALT_CUDA_CC == 89
+/// Ada port (WS-MOE): the NVFP4 products launch the sm_89 kernel (true, the default unless the environment sets
+/// BASALT_ADA_MMQ=0) or llama.cpp's mul_mat_q (false).  Both give the same bits; the switch is for A/B tests and
+/// the end-to-end gates.
+void ada_kernels(bool on);
+/// Which of the two the next NVFP4 product launches.
+bool ada_kernels_on();
+/// How many products the sm_89 kernel has run so far.
+unsigned long long ada_kernel_launches();
+/// Whether a product of `ggml_type` weights [w_rows, w_cols] with activations at `xq` may set Product::y_rows: the sm_89
+/// kernel is on and takes it (NVFP4, w_rows a multiple of 128, w_cols of 256, xq 16-byte aligned).
+bool ada_rows(int ggml_type, int64_t w_rows, int64_t w_cols, const void* xq);
+#endif
 
 /// The launch context (llama.cpp's MMQ keeps a small scratch pool for its stream-k fixup).  One per prompt path.
 class Context {
@@ -142,6 +163,19 @@ struct SwigluForm {
 };
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream,
             const float* tail = nullptr, const int32_t* bounds = nullptr, int n = 0, const SwigluForm& form = {});
+
+#if BASALT_CUDA_CC == 89
+/// Ada port (WS-MOE): `quantize` (no row map) of FP16 rows `x16`: the bytes quantize() writes for the rows widened to
+/// FP32, without the FP32 rows.  false (nothing launched) unless the sm_89 kernels are on and `ggml_type` takes one scale
+/// per 32 values, cols and ld are multiples of 4 and x16 is 8-byte aligned.
+bool quantize_f16(const void* x16, void* xq, int ggml_type, int64_t cols, int64_t ld, int64_t rows, void* stream);
+/// Ada port (WS-MOE): swiglu() of `gu` (rows, n_ff, interleaved, tail, bounds, n as there; no softcaps, packed tails)
+/// straight to q8_1 for weights of `d_type`: the bytes quantize(h, nullptr, xq, d_type, n_ff, n_ff, rows, stream) writes
+/// for the h swiglu() would write, without writing h.  false (nothing launched) unless the sm_89 kernels are on
+/// (ada_kernels_on()) and d_type takes one scale per 32 values (NVFP4, IQ4, MXFP4, Q8_0, ...) and n_ff % 4 == 0.
+bool swiglu_quantize(const float* gu, void* xq, int d_type, int64_t rows, int64_t n_ff, bool interleaved, void* stream,
+                     const float* tail = nullptr, const int32_t* bounds = nullptr, int n = 0);
+#endif
 
 /// dst[i] = i for i < n (the identity row map MMQ's MoE mode writes through).
 void iota(int32_t* dst, int64_t n, void* stream);

@@ -1003,8 +1003,178 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
     }
 }
 
+#if BASALT_CUDA_CC == 89
+// Ada port (WS-MOE): mul_mat_q_ada, the sm_89 form of mul_mat_q for NVFP4 (the same bits; see mmq_ada.cuh).  Here, after
+// the code above, so the line numbers its error messages carry stay those of a Blackwell build.
+#include "mmq_ada.cuh"
+
+// Ada port (WS-MOE): the NVFP4 products on mul_mat_q_ada (mmq_ada.cuh), which gives mul_mat_q's bits.
+// mmq_ada_on(): BASALT_ADA_MMQ=0 in the environment, or mmq_ada_set(false), keeps every product on mul_mat_q (mmq_host.cu).
+bool mmq_ada_on();
+void mmq_ada_set(bool on);
+// mul_mat_q_ada launches so far (the tests check that it ran)
+void mmq_ada_count();
+unsigned long long mmq_ada_launches();
+
+template <int J>
+static void mul_mat_q_ada_prepare() {
+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_ada<J>), mmq_ada::nbytes_shared<J>());
+}
+
+// launch_mul_mat_q_impl's stream-k launch (the grid, the fixup buffer and the fixup kernel) with mul_mat_q_ada<J>
+template <int J>
+static void launch_mul_mat_q_ada(ggml_backend_cuda_context & ctx, const mmq_args & args, const int32_t * y_rows,
+                                 const int64_t ncols_y, cudaStream_t stream) {
+    // a tile width without a config has no kernel: mul_mat_q_ada_J never picks it
+    if constexpr (ggml_cuda_mmq_get_config(GGML_TYPE_NVFP4, J, false).type == GGML_TYPE_COUNT) {
+        GGML_ABORT("mul_mat_q_ada: no config for J=%d", J);
+    } else {
+        constexpr ggml_type type = GGML_TYPE_NVFP4;
+        const int id = ggml_cuda_get_device();
+        const int nsm = ggml_cuda_info().devices[id].nsm;
+        const int warp_size = ggml_cuda_info().devices[id].warp_size;
+
+        const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, false);
+        const int nwarps = config.nthreads / warp_size;
+        const dim3 block_dims(warp_size, nwarps, 1);
+        const int nbytes_shared = mmq_ada::nbytes_shared<J>();
+        mul_mat_q_ada_prepare<J>();
+
+        const int nty  = (args.nrows_x   + config.I - 1) / config.I;
+        const int ntx  = (args.ncols_max + config.J - 1) / config.J;
+        const int ntzw = args.nchannels_y * args.nsamples_y;
+
+        const uint3 blocks_per_ne00_fd = init_fastdiv_values(args.ncols_x / ggml_cuda_type_traits<type>::qk);
+        const uint3 ntx_fd             = init_fastdiv_values(ntx);
+        const uint3 nchannels_y_fd     = init_fastdiv_values(args.nchannels_y);
+        const uint3 nsamples_y_fd      = init_fastdiv_values(args.nsamples_y);
+
+        const int ntiles_dst = ntx * nty * ntzw;
+        const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
+        const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
+        const dim3 block_nums_stream_k(tiles_efficiency_percent >= 90 ? ntiles_dst : nsm, 1, 1);
+
+        GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30));
+
+        const bool fixup_needed = ntiles_dst % block_nums_stream_k.x != 0;
+
+        ggml_cuda_pool & pool = ctx.pool(id);
+        ggml_cuda_pool_alloc<float> tmp_fixup(pool);
+        if (fixup_needed) {
+            tmp_fixup.alloc(block_nums_stream_k.x * config.J*config.I);
+        }
+
+        const dim3 block_nums_fixup(block_nums_stream_k.x, config.I/warp_size, 1);
+        const dim3 block_dims_fixup(block_dims.x, block_dims.y/2, block_dims.z);
+
+        mul_mat_q_ada<J><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
+            (args.x, args.x_ptrs, args.y, y_rows, args.ids_dst, args.expert_bounds, args.dst, tmp_fixup.ptr,
+             blocks_per_ne00_fd, args.nrows_x, args.stride_row_x, ncols_y, args.nrows_dst,
+             nchannels_y_fd, args.x_ptrs ? 0 : args.stride_channel_x, ntx_fd);
+        mmq_ada_count();
+
+        if (!fixup_needed) {
+            return;
+        }
+
+        CUDA_CHECK(cudaGetLastError());
+        mul_mat_q_stream_k_fixup<type, J, false><<<block_nums_fixup, block_dims_fixup, 0, stream>>>
+            (args.ids_dst, args.expert_bounds, args.dst, tmp_fixup.ptr, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,
+             args.nrows_dst, nchannels_y_fd, args.stride_channel_dst, nsamples_y_fd, args.stride_sample_dst,
+             ntx_fd);
+    }
+}
+
+// Whether mul_mat_q_ada takes these arguments: NVFP4 weights of whole 128-row tiles (mul_mat_q's non-fallback
+// configs) and whole 256-value K steps, the MoE form (expert bounds and dst rows given, one sample, a channel per
+// expert), 16-byte aligned activations; and the tile width mul_mat_q_switch_J would launch, 0 if none.
+template <ggml_type type>
+static int mul_mat_q_ada_J(const mmq_args & args) {
+    static_assert(type == GGML_TYPE_NVFP4, "mul_mat_q_ada: NVFP4");
+    if (args.type_x != GGML_TYPE_NVFP4 || args.nrows_x % 128 != 0 || args.ncols_x % MMQ_ITER_K != 0 ||
+        args.ids_dst == nullptr || args.expert_bounds == nullptr || args.nchannels_x != args.nchannels_y ||
+        args.nsamples_x != 1 || args.nsamples_y != 1 || args.stride_channel_y != 0 || args.stride_channel_dst != 0 ||
+        (uintptr_t) args.y % 16 != 0) {
+        return 0;
+    }
+    // mul_mat_q_switch_J's choice, line for line
+    const int    id    = ggml_cuda_get_device();
+    const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
+    int J_best        = 0;
+    int ntiles_J_best = INT_MAX;
+    for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
+        const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(GGML_TYPE_NVFP4, J, false);
+        if (config.type == GGML_TYPE_COUNT) {
+            continue;
+        }
+        if (mmq_get_nbytes_shared(config) > smpbo) {
+            continue;
+        }
+        const int ntiles_x = (args.ncols_opt + config.J - 1) / config.J;
+        if (ntiles_x < ntiles_J_best) {
+            J_best = J;
+            ntiles_J_best = ntiles_x;
+        }
+    }
+    // mul_mat_q_ada's larger shared memory
+    static const int ada_max_smem = mmq_ada::nbytes_shared<128>();
+    if (J_best == 0 || (size_t) ada_max_smem > smpbo) {
+        return 0;
+    }
+    return J_best;
+}
+
+// The product on mul_mat_q_ada<J>; y_rows/ncols_y: see mul_mat_q_ada (nullptr and args.ncols_y: the rows in order).
+template <ggml_type type>
+static void mul_mat_q_ada_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, const int J, const int32_t * y_rows,
+                                   const int64_t ncols_y, cudaStream_t stream) {
+    switch (J) {
+        case   8: launch_mul_mat_q_ada<  8>(ctx, args, y_rows, ncols_y, stream); break;
+        case  16: launch_mul_mat_q_ada< 16>(ctx, args, y_rows, ncols_y, stream); break;
+        case  24: launch_mul_mat_q_ada< 24>(ctx, args, y_rows, ncols_y, stream); break;
+        case  32: launch_mul_mat_q_ada< 32>(ctx, args, y_rows, ncols_y, stream); break;
+        case  40: launch_mul_mat_q_ada< 40>(ctx, args, y_rows, ncols_y, stream); break;
+        case  48: launch_mul_mat_q_ada< 48>(ctx, args, y_rows, ncols_y, stream); break;
+        case  56: launch_mul_mat_q_ada< 56>(ctx, args, y_rows, ncols_y, stream); break;
+        case  64: launch_mul_mat_q_ada< 64>(ctx, args, y_rows, ncols_y, stream); break;
+        case  72: launch_mul_mat_q_ada< 72>(ctx, args, y_rows, ncols_y, stream); break;
+        case  80: launch_mul_mat_q_ada< 80>(ctx, args, y_rows, ncols_y, stream); break;
+        case  88: launch_mul_mat_q_ada< 88>(ctx, args, y_rows, ncols_y, stream); break;
+        case  96: launch_mul_mat_q_ada< 96>(ctx, args, y_rows, ncols_y, stream); break;
+        case 104: launch_mul_mat_q_ada<104>(ctx, args, y_rows, ncols_y, stream); break;
+        case 112: launch_mul_mat_q_ada<112>(ctx, args, y_rows, ncols_y, stream); break;
+        case 120: launch_mul_mat_q_ada<120>(ctx, args, y_rows, ncols_y, stream); break;
+        case 128: launch_mul_mat_q_ada<128>(ctx, args, y_rows, ncols_y, stream); break;
+        default:
+            basalt::log::error("basalt", "mul_mat_q_ada: J=%d", J);
+            GGML_ABORT("fatal error");
+    }
+}
+
+// The NVFP4 products whose activation rows are given by y_rows (see mul_mat_q_ada): mul_mat_q_ada only, so the
+// arguments must pass mul_mat_q_ada_J and the kernel must be on (mmq_ada_on()).  instances/mmq_nvfp4.cu.
+void mul_mat_q_nvfp4_rows(ggml_backend_cuda_context & ctx, const mmq_args & args, const int32_t * y_rows, int64_t ncols_y,
+                          cudaStream_t stream);
+// Whether mul_mat_q_nvfp4_rows takes these arguments.  instances/mmq_nvfp4.cu.
+bool mul_mat_q_nvfp4_rows_fit(const mmq_args & args);
+#endif
+
 template <ggml_type type>
 void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+#if BASALT_CUDA_CC == 89
+    if constexpr (type == GGML_TYPE_NVFP4) {   // Ada port (WS-MOE)
+        // mul_mat_q_ada pays from 4 pipeline steps of 256 values on (a 2048-wide gate/up product: 6-15% faster than
+        // mul_mat_q); with 2 (the down product, K = 512) its prologue and the conversion step cost more than the overlap
+        // saves (4-11% slower), so those stay on mul_mat_q.  Product::y_rows products take it at any K.
+        if (mmq_ada_on() && args.ncols_x >= 4 * MMQ_ITER_K) {
+            const int J = mul_mat_q_ada_J<type>(args);
+            if (J != 0) {
+                mul_mat_q_ada_switch_J<type>(ctx, args, J, nullptr, args.ncols_y, stream);
+                return;
+            }
+        }
+    }
+#endif
     if (args.nrows_x % 128 == 0) {
         constexpr bool fallback = false;
         mul_mat_q_switch_J<type, fallback>(ctx, args, stream);
@@ -1033,9 +1203,27 @@ static void mul_mat_q_load_J(const size_t smpbo) {
     }
 }
 
+#if BASALT_CUDA_CC == 89
+template <int J>
+static void mul_mat_q_ada_load_J() {   // Ada port (WS-MOE)
+    if constexpr (J <= 128) {
+        if constexpr (ggml_cuda_mmq_get_config(GGML_TYPE_NVFP4, J, false).type != GGML_TYPE_COUNT) {
+            ggml_cuda_func_load((const void *) mul_mat_q_ada<J>);
+            mul_mat_q_ada_prepare<J>();
+        }
+        mul_mat_q_ada_load_J<J + 8>();
+    }
+}
+#endif
+
 template <ggml_type type>
 void mul_mat_q_load(int64_t nrows_x) {
     const size_t smpbo = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
+#if BASALT_CUDA_CC == 89
+    if constexpr (type == GGML_TYPE_NVFP4) {   // Ada port (WS-MOE): mul_mat_q_ada's tiles too
+        if (nrows_x % 128 == 0) mul_mat_q_ada_load_J<8>();
+    }
+#endif
     if (nrows_x % 128 == 0) mul_mat_q_load_J<type, false, 8>(smpbo);
     else mul_mat_q_load_J<type, true, 8>(smpbo);
 }

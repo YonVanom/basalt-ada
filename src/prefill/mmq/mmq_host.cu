@@ -101,3 +101,26 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(i
 }
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {}
+
+#if BASALT_CUDA_CC == 89
+// Ada port (WS-MOE): which kernel the NVFP4 products launch - mul_mat_q_ada (mmq_ada.cuh, the default) or llama.cpp's
+// mul_mat_q (BASALT_ADA_MMQ=0, or basalt::prefill::mmq::ada_kernels(false)).  Both give the same bits.
+#include <atomic>
+#include <cstring>
+namespace {
+std::atomic<int> g_mmq_ada{-1};   // -1: not read yet
+std::atomic<unsigned long long> g_mmq_ada_launches{0};
+}
+bool mmq_ada_on() {
+    int v = g_mmq_ada.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = std::getenv("BASALT_ADA_MMQ");
+        v = (e != nullptr && std::strcmp(e, "0") == 0) ? 0 : 1;
+        g_mmq_ada.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+void mmq_ada_set(bool on) { g_mmq_ada.store(on ? 1 : 0, std::memory_order_relaxed); }
+void mmq_ada_count() { g_mmq_ada_launches.fetch_add(1, std::memory_order_relaxed); }
+unsigned long long mmq_ada_launches() { return g_mmq_ada_launches.load(std::memory_order_relaxed); }
+#endif
