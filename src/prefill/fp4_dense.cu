@@ -29,6 +29,10 @@
 #include <type_traits>
 
 #include "basalt/log.hpp"
+#include "basalt/core/cuda_cc.hpp"
+#if BASALT_ADA_DEVICE
+#include "ada_e2m1_round.cuh"   // sm_89: the FP32 -> E2M1 rounding in software
+#endif
 
 namespace basalt::prefill::fp4_dense {
 namespace {
@@ -175,6 +179,9 @@ template <int N, class F> __device__ __forceinline__ void with_live(int live, F&
 // BF: the plain product's dst is BF16, rounded once (Add widens it, adds in fp32 and rounds once).
 template <bool SWIGLU, bool ADD, bool BF = false>
 __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Params p) {
+#if BASALT_ADA_DEVICE
+    __trap();   // Ada port: no block-scaled FP4 MMA / TMA on sm_89; the host never launches this there
+#else
     constexpr int branches = SWIGLU ? 2 : 1;
     constexpr int loaded_rows = kBR / branches;
     extern __shared__ __align__(128) unsigned char shared_bytes[];
@@ -466,6 +473,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                 }
             }
     }
+#endif
 }
 
 // One warp per token row (and per padding row of the last scale tile).  Token scale g = amax / (6 * 448); per 16 values
@@ -572,8 +580,12 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             unsigned short c;
+#if BASALT_ADA_DEVICE
+            c = ada::e2m1x2_rn(v[2 * j + 1] * inv, v[2 * j] * inv);   // sm_89: no e2m1 cvt (value 2j in the low nibble)
+#else
             asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
                 : "=h"(c) : "f"(v[2 * j] * inv), "f"(v[2 * j + 1] * inv));   // the first source is the high nibble
+#endif
             w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
         }
         *reinterpret_cast<uint2*>(codes + r * (cols / 2) + 8 * b) = make_uint2(w[0], w[1]);
@@ -626,6 +638,11 @@ int64_t padded(int64_t tokens) { return (tokens + kBT - 1) / kBT * kBT; }
 
 template <bool SWIGLU, bool ADD, bool BF = false> void launch(Params p, const void* w0, const void* w1, int64_t rows, int64_t K,
                                              const void* act, int64_t tokens, cudaStream_t s) {
+#if BASALT_ADA
+    // Ada port: the dense W4A4 product is TMA + FP4 block-scaled MMA (sm_120 only); no model of this port uses it
+    basalt::log::error("basalt", "fp4 dense: the NVFP4 tensor-core product needs sm_120 FP4 tensor cores (this build: sm_89)");
+    std::exit(1);
+#endif
     constexpr int loaded_rows = kBR / (SWIGLU ? 2 : 1);
     static std::atomic<bool> configured[64];   // the shared-memory opt-in is per device and per kernel
     int dev = 0;

@@ -3,6 +3,8 @@
 #include "common.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/core/cuda_cc.hpp"   // BASALT_ADA (FP4_MIN_TOKENS)
+#include <cstdint>
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
@@ -59,7 +61,14 @@ struct MmqPlan {
 };
 
 // A chunk shorter than this leaves most expert tiles nearly empty and the per-expert launches dominate: MMQ is faster.
+#if BASALT_ADA
+// Ada port (sm_89): no FP4 block-scaled tensor cores and no TMA, so no chunk is long enough: every prompt chunk's NVFP4
+// experts run MMQ (its integer per-16-scale dot), and the buffers layout.cpp sizes from this hold MMQ's planes for
+// every row of a chunk.  The FP4 kernels of moe_fp4.cu trap on sm_89 and are never launched.
+constexpr int64_t FP4_MIN_TOKENS = INT64_MAX;
+#else
 constexpr int64_t FP4_MIN_TOKENS = 1024;
+#endif
 // The peer card takes the rows of routed-only chunks up to this size, no more: past it a slower peer's share binds the
 // chunk.
 constexpr int64_t kPeerSlowRows = 2559;

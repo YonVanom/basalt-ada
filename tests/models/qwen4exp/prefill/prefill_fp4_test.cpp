@@ -19,6 +19,7 @@
 // CUDA device.
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/core/cuda_cc.hpp"   // BASALT_ADA: the down check on sm_89
 
 #include "basalt/ggml/ggml.h"
 
@@ -659,6 +660,12 @@ int parity(cudaStream_t s) {
     std::vector<float> r_same((size_t) rows * N), r_dbl((size_t) rows * N), r_f16((size_t) rows * N),
                        r_gu((size_t) rows * 1280), r_gu4((size_t) rows * 1280), r_dn4((size_t) rows * N),
                        r_h4((size_t) rows * FF);
+#if BASALT_ADA
+    // sm_89: the down product also against the A4 rounding of the GPU's own H (fh). The reference above rounds the
+    // double H, and the f16-MMA gate/up sums in another FP32 order than the FP4 MMA: an H value at a rounding boundary
+    // takes the other code now and then, which moves a whole output row (see the check below)
+    std::vector<float> r_dn4_own((size_t) rows * N);
+#endif
     const auto* tr = ggml_get_type_traits(GGML_TYPE_NVFP4);
     parallel(E, [&](int e) {
         if (L.cnt[(size_t) e] == 0) return;
@@ -711,6 +718,18 @@ int parity(cudaStream_t s) {
                 for (int k = 0; k < FF; ++k) a += (double) w[k] * h4r[(size_t) k];
                 r_dn4[(size_t) p * N + o] = (float) a;
             }
+#if BASALT_ADA
+            {
+                std::vector<float> hg(FF);
+                a4_round(fh.data() + (size_t) p * FF, hg.data(), FF);
+                for (int o = 0; o < N; ++o) {
+                    const float* w = wd.data() + (size_t) o * FF;
+                    double a = 0;
+                    for (int k = 0; k < FF; ++k) a += (double) w[k] * hg[(size_t) k];
+                    r_dn4_own[(size_t) p * N + o] = (float) a;
+                }
+            }
+#endif
             float* ys = r_same.data() + (size_t) p * N;
             float* yd = r_dbl.data() + (size_t) p * N;
             float* yf = r_f16.data() + (size_t) p * N;
@@ -787,6 +806,14 @@ int parity(cudaStream_t s) {
                 fe.rms, fe.worst, fm.rms);
     std::printf("  FP4 gate/up vs A4-rounding reference: rms %.3e (tol 1e-5)\n", f4gu);
     std::printf("  FP4 down vs A4-rounding reference:    rms %.3e worst row %.3e (tol rms 1e-4)\n", f4dn.rms, f4dn.worst);
+#if BASALT_ADA
+    // sm_89: the down product on the GPU's own H rounding must meet the 1e-4 (that is the kernel's error); against the
+    // double H's rounding the code flips at rounding boundaries are allowed up to 2.5e-4 RMS
+    const Err f4dn_own = compare(fy, r_dn4_own, (size_t) rows);
+    std::printf("  sm_89: FP4 down vs A4 rounding of the GPU's H: rms %.3e worst row %.3e (tol rms 1e-4); "
+                "vs the double H's rounding tol rms 2.5e-4\n", f4dn_own.rms, f4dn_own.worst);
+    const bool down_ok = f4dn_own.rms <= 1e-4 && f4dn.rms <= 2.5e-4;
+#endif
     std::printf("  FP4 output independent of tile position and neighbours (bitwise): %s\n", indep ? "yes" : "NO");
     std::printf("  FP4 output hashes (FNV-1a): H %016llx, layer %016llx\n", (unsigned long long) fnv(fh),
                 (unsigned long long) fnv(fy));
@@ -818,9 +845,15 @@ int parity(cudaStream_t s) {
     bool split_ok = split_equivalence("routing A (2 hot experts)", L, x_dev.as<float>(), blob, s);
     split_ok &= split_equivalence("routing B (5 hot experts)", Lb, x_dev.as<float>(), blob, s);
     const bool edge_ok = edge_activations(host, blob, s);
+#if BASALT_ADA
+    const bool ok = split_ok && edge_ok && fe.rms <= 0.2 && fm.rms <= 0.2 && grms <= 1e-5 && gworst <= 1e-4 && es.rms <= 2e-4 && es.worst <= 1e-2 && ed.rms <= 2.5e-2 &&
+                    ef.rms <= 2e-2 && same_gather && zero_ok &&
+                    f4gu <= 1e-5 && down_ok && indep && planes_ok && fused_same && hrms <= 1e-5;
+#else
     const bool ok = split_ok && edge_ok && fe.rms <= 0.2 && fm.rms <= 0.2 && grms <= 1e-5 && gworst <= 1e-4 && es.rms <= 2e-4 && es.worst <= 1e-2 && ed.rms <= 2.5e-2 &&
                     ef.rms <= 2e-2 && same_gather && zero_ok &&
                     f4gu <= 1e-5 && f4dn.rms <= 1e-4 && indep && planes_ok && fused_same && hrms <= 1e-5;
+#endif
     std::printf("parity: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

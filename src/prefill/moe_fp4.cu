@@ -17,6 +17,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include "basalt/log.hpp"
+#include "basalt/core/cuda_cc.hpp"
+#if BASALT_ADA_DEVICE
+#include "ada_e2m1_round.cuh"   // sm_89: the FP32 -> E2M1 rounding in software
+#include "../kernels/cuda/fp4_cvt.cuh"   // sm_89: E2M1 / E4M3 codes to f16 for the MMA operands
+#endif
 
 namespace basalt::prefill::fp4 {
 namespace {
@@ -142,8 +147,12 @@ __device__ __forceinline__ void e2m1_block(const float* x, float inv, uint32_t* 
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         unsigned short c;
+#if BASALT_ADA_DEVICE
+        c = ada::e2m1x2_rn(x[j + 8] * inv, x[j] * inv);   // sm_89: no e2m1 cvt
+#else
         asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
             : "=h"(c) : "f"(x[j] * inv), "f"(x[j + 8] * inv));
+#endif
         w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
     }
 }
@@ -274,8 +283,12 @@ __global__ void quantize_kernel(const XT* __restrict__ x, const int32_t* __restr
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 unsigned short c;
+#if BASALT_ADA_DEVICE
+                c = ada::e2m1x2_rn(v[j + 8], v[j]);   // sm_89: no e2m1 cvt
+#else
                 asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
                     : "=h"(c) : "f"(v[j]), "f"(v[j + 8]));
+#endif
                 w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
             }
         }
@@ -461,6 +474,89 @@ __device__ __forceinline__ float swiglu_tail(float g, float u, float4 s) {
     return h;
 }
 
+#if BASALT_ADA_DEVICE
+// ---------------------------------------------------------------- Ada (sm_89) body of the block-scaled MMA
+// sm_89 has no kind::mxf4nvf4 MMA. Each E2M1 code times its UE4M3 sub-block scale is exact in f16 (at most 6 significant
+// bits, |v| <= 6 * 448, smallest non-zero 2^-10), so both operands are dequantized in registers and multiplied on
+// mma.sync m16n8k16 f16 with FP32 accumulation; the per-token FP32 scale stays in the epilogue (as on Blackwell).
+// In a 64-value step thread tig holds the 32-bit words at bytes 4 tig and 16 + 4 tig of a row's 32 code bytes (sub-blocks
+// tig / 2 and 2 + tig / 2: the words the Blackwell B fragment reads); MMA k slice m (0..3) takes byte m of the first word as
+// its k pair tig and byte m of the second as k pair tig + 4, on both operands, so every slice pairs the same values of the
+// activation and the weight row and the four slices cover the step's 64 values once. A row's sum runs over its k-tiles and
+// steps in a fixed order that does not depend on the tile, the block or the batch: a row's bits do not depend on its
+// neighbours.
+
+// the four UE4M3 sub-block scales of a step (bit 7 ignored, 0x7F as 0, as the Blackwell MMA reads them) as the two f16x2
+// broadcasts thread tig multiplies its words by
+__device__ __forceinline__ void ada_scales(uint32_t sc, int tig, uint32_t& s0, uint32_t& s1) {
+    sc &= 0x7f7f7f7fu;
+    sc &= ~__vcmpeq4(sc, 0x7f7f7f7fu);
+    uint32_t lo, hi;
+    basalt::kernels::e4m3x4_f16x2(sc, lo, hi);   // {scale 0, scale 1}, {scale 2, scale 3}
+    const uint32_t sel = (tig & 2) ? 0x3232u : 0x1010u;
+    s0 = __byte_perm(lo, 0u, sel);
+    s1 = __byte_perm(hi, 0u, sel);
+}
+// a word of 8 E2M1 codes times its scale broadcast: 4 f16x2 (byte j's two codes in d[j]), exact
+__device__ __forceinline__ void ada_dq(uint32_t w, uint32_t s2, uint32_t (&d)[4]) {
+    basalt::kernels::e2m1x8_f16x2(w, d);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const __half2 v = __hmul2(*reinterpret_cast<const __half2*>(&d[i]), *reinterpret_cast<const __half2*>(&s2));
+        d[i] = *reinterpret_cast<const uint32_t*>(&v);
+    }
+}
+__device__ __forceinline__ void ada_mma(float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+// One k-tile of a warp's 64 tokens x 32 weight rows (acc[mt][r] as the Blackwell kernels hold it): the stage's weight rows
+// at bs (as load_stage placed them), its TM activation terms at as0 + u * kBlockTiles * kAStage (the warp's tile).
+template <bool SWIGLU, int TM>
+__device__ __forceinline__ void ada_ktile(float (&acc)[4][4][4], const uint8_t* as0, const uint8_t* bs, int kt, bool half_last,
+                                          const uint8_t* w_src, size_t row_bytes, int rb, int half, int warp_n, int group,
+                                          int tig) {
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+        if (s == 1 && half_last) break;   // a half last k-tile
+        uint32_t bw[4][2][4];             // the weight rows' words, dequantized
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
+            const int odd = (int) (((uintptr_t) (w_src + (size_t) b_row<SWIGLU>(rb, sr, half) * row_bytes + (size_t) kt * kBRowBytes) >> 3) & 1u);
+            const uint8_t* p = bs + sr * kBRowStride + (odd << 3) + s * 36;
+            uint32_t s0, s1;
+            ada_scales(*(const uint32_t*) p, tig, s0, s1);
+            ada_dq(*(const uint32_t*) (p + 4 + 4 * tig), s0, bw[r][0]);
+            ada_dq(*(const uint32_t*) (p + 20 + 4 * tig), s1, bw[r][1]);
+        }
+#pragma unroll
+        for (int u = 0; u < TM; ++u) {   // the weight fragments serve both terms
+            const uint8_t* as = as0 + u * kBlockTiles * kAStage;
+#pragma unroll
+            for (int mt = 0; mt < 4; ++mt) {
+                uint32_t aw[2][2][4];   // [token row g / g + 8][word]
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int row = mt * 16 + group + 8 * h;
+                    const uint8_t* rp = as + row * 64;
+                    uint32_t s0, s1;
+                    ada_scales(*(const uint32_t*) (as + kACodeBytes + row * 8 + 4 * s), tig, s0, s1);
+                    ada_dq(*(const uint32_t*) (rp + swz(row, s * 32 + 4 * tig)), s0, aw[h][0]);
+                    ada_dq(*(const uint32_t*) (rp + swz(row, s * 32 + 16 + 4 * tig)), s1, aw[h][1]);
+                }
+#pragma unroll
+                for (int m = 0; m < 4; ++m)
+#pragma unroll
+                    for (int r = 0; r < 4; ++r)
+                        ada_mma(acc[mt][r], aw[0][0][m], aw[1][0][m], aw[0][1][m], aw[1][1][m], bw[r][0][m], bw[r][1][m]);
+            }
+        }
+    }
+}
+#endif
+
 // One pipeline stage: the block's activation tiles (runs of the tiled planes, or GATHER: each row's token codes, their
 // 16-byte chunks swizzled as quantize() places them, and its scales) and the block's weight rows
 template <bool GATHER, bool SWIGLU, int TM = 1>
@@ -600,6 +696,10 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
         const int stage = kt % NS;
         const uint8_t* as0 = smem + stage * TM * kBlockTiles * kAStage + warp_m * kAStage;
         const uint8_t* bs = smem + NS * TM * kBlockTiles * kAStage + stage * kBStage;
+#if BASALT_ADA_DEVICE
+        ada_ktile<SWIGLU, TM>(acc, as0, bs, kt, kt == nkt - 1 && (a.w_cols & (kKTile - 1)), w_src, row_bytes, rb, a.half,
+                              warp_n, group, tig);
+#else
 #pragma unroll
         for (int s = 0; s < 2; ++s) {
             if (s == 1 && kt == nkt - 1 && (a.w_cols & (kKTile - 1))) break;   // a half last k-tile
@@ -632,6 +732,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                     for (int r = 0; r < 4; ++r) mma_fp4(acc[mt][r], af[mt], b0[r], b1[r], asc[mt], sb[r]);
             }
         }
+#endif
     }
     cp_wait<0>();
     if (!live) return;
@@ -729,6 +830,9 @@ __device__ __forceinline__ void load_stage256(int stage, int kt, uint8_t* smem, 
 
 template <bool GATHER, bool SWIGLU>
 __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a) {
+#if BASALT_ADA_DEVICE
+    __trap();   // Ada port: no block-scaled FP4 MMA / TMA on sm_89; the host never launches this there
+#else
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kBlockTiles * kTileTokens];
     const int rb = blockIdx.x, y = blockIdx.y;
@@ -886,6 +990,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
                 for (int r = 0; r < 8; ++r) *(float2*) (out + 8 * r) = make_float2(acc[mt][r][2 * h] * g, acc[mt][r][2 * h + 1] * g);
             }
         }
+#endif
 }
 
 __global__ void tails_kernel(GemmArgs a, size_t off, int n, float* dst) {
@@ -989,6 +1094,9 @@ __global__ __launch_bounds__(kThreads, 1) void batch_gemm_kernel(const BatchGemm
         const int stage = kt % NS;
         const uint8_t* as = smem + stage * kBlockTiles * kAStage + warp_m * kAStage;
         const uint8_t* bs = smem + NS * kBlockTiles * kAStage + stage * kBStage;
+#if BASALT_ADA_DEVICE
+        ada_ktile<SWIGLU, 1>(acc, as, bs, kt, false, w_src, row_bytes, rb, a.half, warp_n, group, tig);
+#else
 #pragma unroll
         for (int s = 0; s < 2; ++s) {
             unsigned b0r[4], b1r[4], sb[4];
@@ -1015,6 +1123,7 @@ __global__ __launch_bounds__(kThreads, 1) void batch_gemm_kernel(const BatchGemm
 #pragma unroll
                 for (int r = 0; r < 4; ++r) mma_fp4(acc[mt][r], af[mt], b0r[r], b1r[r], asc[mt], sb[r]);
         }
+#endif
     }
     cp_wait<0>();
     if (!live) return;
@@ -1231,6 +1340,9 @@ __device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.
 template <bool GATE>
 __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_constant__ Maps maps,
                                                                   const __grid_constant__ Args a) {
+#if BASALT_ADA_DEVICE
+    __trap();   // Ada port: no block-scaled FP4 MMA / TMA on sm_89; the host never launches this there
+#else
     using S = Shape<GATE>;
     const int row_tiles = a.rows / S::features;
     const int32_t* const bo = GATE ? a.blk_gate : a.blk_off;
@@ -1455,6 +1567,7 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
             }
         }
     }
+#endif
 }
 
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
@@ -1523,7 +1636,11 @@ template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int6
 
 }  // namespace
 
+#if BASALT_ADA
+bool tma_fits(int, int) { return false; }   // Ada port: no TMA on sm_89
+#else
 bool tma_fits(int n_embd, int ff) { return tma::fits(n_embd, ff); }
+#endif
 
 size_t a4_bytes(int64_t rows, int64_t cols, int experts) {
     return (size_t) ((rows + kTileTokens - 1) / kTileTokens + experts) * (size_t) ((cols + kKTile - 1) / kKTile) * kAStage;
@@ -1649,7 +1766,11 @@ void run(const Product& p, void* stream) {
             basalt::log::error("basalt", "prefill fp4: a layer's experts need blk_off and token rows with the gate");
             std::exit(1);
         }
+#if BASALT_ADA
+        const bool wide = false;   // Ada port: gemm_kernel_256 has no sm_89 body; the 128-row kernel takes the two terms
+#else
         const bool wide = p.two && p.w_rows % kRows256 == 0;
+#endif
         if (p.w_cols % 64 || (!wide && (p.w_cols / 64 * 36) % 8)) {
             basalt::log::error("basalt", "prefill fp4: %lld weight columns (whole 64-value blocks; the 128-row tiles take 8-byte rows)",
                                (long long) p.w_cols);
