@@ -1,6 +1,7 @@
 #include <vector>
 // src/models/qwen4exp/prefill/gemm.cu - see include/basalt/models/qwen4exp/prefill/gemm.hpp.
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
+#include "basalt/core/cuda_cc.hpp"   // BASALT_ADA: the sm_89 algorithm search of pinned()
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
@@ -169,6 +170,12 @@ bool thin_fits(const uint16_t* X, const uint16_t* W, int64_t N, int64_t K, float
     return N <= kThinMaxN && K % TH_BK == 0 && ((uintptr_t) X & 15) == 0 && ((uintptr_t) W & 15) == 0 &&
            (beta == 0.0f || beta == 1.0f);
 }
+#if BASALT_ADA
+// the thin kernel's operand rules without its N bound (it walks N in 32-row tiles): sm_89's dense BF16 / FP16 products
+bool thin_fits_any_n(const uint16_t* X, const uint16_t* W, int64_t K, float beta) {
+    return K % TH_BK == 0 && ((uintptr_t) X & 15) == 0 && ((uintptr_t) W & 15) == 0 && (beta == 0.0f || beta == 1.0f);
+}
+#endif
 void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K, float beta, cudaStream_t s);
 void thin(bool f16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
           float beta, cudaStream_t s) {
@@ -243,6 +250,71 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
          cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
          cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws) ==
              CUBLAS_STATUS_SUCCESS;
+#if BASALT_ADA
+    // sm_89: cuBLASLt often offers no split-K 1 algorithm for a shape (every candidate splits K, so a row's bits would
+    // move with the chunk width), or its best one is not valid at every probed width. The list is walked in its order:
+    // first for an algorithm that is split-K 1 and valid at every probed width as offered, then for one whose split-K is
+    // set to 1 (no reduction scheme) and is then valid at every probed width. Still one algorithm a shape, one K pass.
+    size_t ada_ws = 0;   // the most workspace the algorithm asks for at a probed width
+    const auto every_width = [&](const cublasLtMatmulAlgo_t& al) {
+        bool all = true;
+        ada_ws = 0;
+        for (int64_t t : PIN_PROBE) {
+            cublasLtMatrixLayout_t bt = nullptr, ct = nullptr;
+            if (cublasLtMatrixLayoutCreate(&bt, dt, (uint64_t) K, (uint64_t) t, K) != CUBLAS_STATUS_SUCCESS ||
+                cublasLtMatrixLayoutCreate(&ct, CUDA_R_32F, (uint64_t) N, (uint64_t) t, ldy) != CUBLAS_STATUS_SUCCESS) {
+                all = false;
+            } else {
+                cublasLtMatmulHeuristicResult_t chk{};
+                all = cublasLtMatmulAlgoCheck(g_pin_lt, p.op, p.a, bt, ct, ct, &al, &chk) == CUBLAS_STATUS_SUCCESS &&
+                      chk.workspaceSize <= ws;
+                ada_ws = std::max(ada_ws, chk.workspaceSize);
+            }
+            if (bt != nullptr) cublasLtMatrixLayoutDestroy(bt);
+            if (ct != nullptr) cublasLtMatrixLayoutDestroy(ct);
+            if (!all) break;
+        }
+        return all;
+    };
+    constexpr int kAdaCandidates = 64;
+    cublasLtMatmulHeuristicResult_t rs[kAdaCandidates]{};
+    int got = 0;
+    bool found = false;
+    if (ok)
+        ok = cublasLtMatmulAlgoGetHeuristic(g_pin_lt, p.op, p.a, b, c, c, pref, kAdaCandidates, rs, &got) ==
+             CUBLAS_STATUS_SUCCESS;
+    for (int pass = 0; pass < 2 && !found; ++pass) {
+        for (int i = 0; ok && i < got && !found; i++) {
+            if (rs[i].state != CUBLAS_STATUS_SUCCESS) continue;
+            cublasLtMatmulAlgo_t al = rs[i].algo;
+            int sp = 0;
+            size_t ret = 0;
+            if (cublasLtMatmulAlgoConfigGetAttribute(&al, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sp, sizeof sp, &ret) !=
+                CUBLAS_STATUS_SUCCESS)
+                continue;
+            if (pass == 0 && sp != 1) continue;
+            if (pass == 1) {
+                if (sp == 1) continue;   // tried as offered
+                const int one = 1;
+                const uint32_t no_reduction = CUBLASLT_REDUCTION_SCHEME_NONE;
+                if (cublasLtMatmulAlgoConfigSetAttribute(&al, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &one, sizeof one) !=
+                        CUBLAS_STATUS_SUCCESS ||
+                    cublasLtMatmulAlgoConfigSetAttribute(&al, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &no_reduction,
+                                                         sizeof no_reduction) != CUBLAS_STATUS_SUCCESS)
+                    continue;
+            }
+            if (every_width(al)) {
+                p.algo = al;
+                p.need_ws = ada_ws;
+                found = true;
+            }
+        }
+    }
+    if (pref != nullptr) cublasLtMatmulPreferenceDestroy(pref);
+    if (b != nullptr) cublasLtMatrixLayoutDestroy(b);
+    if (c != nullptr) cublasLtMatrixLayoutDestroy(c);
+    ok = ok && found;                       // no split-K 1 algorithm valid at every width: every width takes cublasGemmEx
+#else
     cublasLtMatmulHeuristicResult_t rs[16]{};
     int got = 0;
     bool found = false;
@@ -276,6 +348,7 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
         if (bt != nullptr) cublasLtMatrixLayoutDestroy(bt);
         if (ct != nullptr) cublasLtMatrixLayoutDestroy(ct);
     }
+#endif
     p.ok = ok;
     if (!ok)
         basalt::log::warn("basalt", "prefill gemm: no one algorithm for a %lld x %lld product at every window width: "
@@ -527,10 +600,22 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 
 void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                    float beta, const char* what) {
+#if BASALT_ADA
+    // sm_89: every BF16 / FP16 product whose operands the thin kernel takes runs it, whatever N. cuBLAS on sm_89 sums a
+    // row in an order that depends on the algorithm (no one of them is the m16n8k16 chain over k from zero that
+    // gr_up_mix and the Blackwell cuBLAS kernels run), so the fused hc up + mix and the product + mix would give other
+    // bits; the thin kernel's order depends on K alone, so a row's bits are the same at every chunk width and equal the
+    // fused kernel's. The products of this size an sm_89 pack runs are few (its dense layers are int8).
+    if ((type == CUDA_R_16BF || type == CUDA_R_16F) && thin_fits_any_n(X, W, K, beta)) {
+        thin(type == CUDA_R_16F, X, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_);
+        return;
+    }
+#else
     if ((type == CUDA_R_16BF || type == CUDA_R_16F) && thin_fits(X, W, N, K, beta)) {
         thin(type == CUDA_R_16F, X, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_);
         return;
     }
+#endif
     const float alpha = 1.0f;
     if (lt_ != nullptr && (device_ == 0 || basalt::core::diagnostics().main_card_bits)) {
         // The shape's one algorithm, whatever this launch's width (#132).  A peer stage keeps its own cuBLAS choice
