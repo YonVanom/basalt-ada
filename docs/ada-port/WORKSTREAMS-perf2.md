@@ -88,3 +88,23 @@ measured. The fused kernel of WS-HCF is on branch `worktree-agent-a9cd48bfb33fa5
 
 **Goal:** a measurably shorter decode hc read on the 4090 for T = 1..8 (cold and hot weights), bit-identical to the
 current Ada path; any other latency cut you find in the stages counts too. Report per-read time old vs new.
+
+---
+
+## WS-HCB: one hc read per window instead of one per token (follow-up of WS-HCS)
+
+**Why:** on Ada the A3B decode issues an n-token window's hyper-connection reads as n separate T = 1 reads
+(`src/models/qwen4exp/kernels/fused_gr.cu:80`, `a3b_read_multi`: `for (t ...) a3b_fp8_read(a[t], stream)`, and the
+equivalent in `gr.cu`), which is where most of the ~320 reads per verify window come from. WS-HCS measured one T = 4 read
+at ~7.5 us against 4 x 7.0 us (STATUS-hcs.md), and the read's bits do not depend on the window width (its tests).
+
+**Owns:** `src/models/qwen4exp/kernels/fused_gr.cu`, `gr.cu`, `fused_gr_body.inc` (Ada branches), the callers' argument
+setup in `src/models/qwen4exp/decode/verify/` and `decode/mtp/` only where needed to pass a window to one read
+(additive Ada branches), their tests (additive), `cmake/ada/hcb.cmake` (new; add `hcb`).
+
+**Goal:** an n-token window's reads as one `hc_fp8_mix_read` of width n (or as few as the arguments allow) wherever the
+per-token arguments are uniform (same weights, rows at a fixed stride); check this, and keep the per-token loop as the
+fallback where they are not. Optionally, WS-HCS's second idea: issue the next read's weight prefetch earlier
+(`HcFusedArgs::pf`). Bitwise bar as above: the window's outputs identical to the per-token reads. Report decode
+read time per verify window (old vs new) and, from a microbenchmark of the decode layer if you can build one, its
+effect per window.
