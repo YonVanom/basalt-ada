@@ -77,3 +77,27 @@ main products do not use them, and a re-run after it gave bitwise the same wikit
 
 Known gap: `native_expert_grouped` still launches trap-bodied stream kernels for 2304 x 1152 NVFP4 / MXFP8 experts on
 sm_89; no qwen4exp shape has that width.
+
+## Phase 2: profile-driven optimisation (WORKSTREAMS-perf.md)
+
+Profile (Nsight Systems, 26k / 202k-token prompts and a 380-token decode): see WORKSTREAMS-perf.md. Findings acted on:
+
+- `--ple-io ram` (configuration, not code): with the default SSD reads of the n-gram table a 26k-token prompt stalled
+  ~0.6 s on the host; 26k prompts went from ~12k to ~16k tok/s. The table takes 10.7 GB of RAM.
+- WS-ATTN (merged): `split_ada_kernel` replaces split-D for int8 KV on sm_89. Static `__shared__` variables had shifted
+  split-D's dynamic shared memory off a 128-byte boundary, halving its cp.async fill rate. Bitwise the same outputs
+  (its parity tests, and wikitext rows identical to the pre-merge engine); 1.75-1.9x faster per call up to 128k.
+  End to end, alternating old / new on the same 202k-token prompt beside a desktop load: 14.9 / 15.6 s old,
+  14.1 / 14.3 s new (6-8%). At 512k-1M the selection kernels (`block_scores_bf16`, `topk_part`) now lead; fixing them
+  needs `prefill/qsa.cpp` windows sized for the 4090's L2 (STATUS-attn.md).
+- WS-HCF (not merged, branch `worktree-agent-a9cd48bfb33fa576e`): a fused one-kernel hyper-connection read, bitwise the
+  same but not faster - in a CUDA graph the four kernels are ~0.06 us apart and the time is each stage's latency
+  (STATUS-hcf.md).
+
+Fixed along the way: `gdn_window_steps_test` raced its own copies against a non-blocking stream (a test bug: it failed
+only beside other GPU work); the Ada CMake fragments are included only with BUILD_TESTING. Lesson: a stale build
+directory produced a nondeterministic engine after the merges; a clean rebuild of the same sources is deterministic and
+bitwise the pre-merge engine - rebuild clean before validating.
+
+Validation after phase 2 (clean build): ctest 99% passed, 2 failed out of 308 (`loader_test`, `path_utf8_test`,
+pre-existing); 20-chunk wikitext rows bitwise identical to the pre-phase-2 engine, and to each other over two runs.
