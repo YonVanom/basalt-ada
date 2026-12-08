@@ -95,9 +95,30 @@ Profile (Nsight Systems, 26k / 202k-token prompts and a 380-token decode): see W
   (STATUS-hcf.md).
 
 Fixed along the way: `gdn_window_steps_test` raced its own copies against a non-blocking stream (a test bug: it failed
-only beside other GPU work); the Ada CMake fragments are included only with BUILD_TESTING. Lesson: a stale build
-directory produced a nondeterministic engine after the merges; a clean rebuild of the same sources is deterministic and
-bitwise the pre-merge engine - rebuild clean before validating.
+only beside other GPU work); the Ada CMake fragments are included only with BUILD_TESTING.
+Correction (phase 3): the "nondeterministic engine" after the WS-ATTN merge was not a stale build. That run started with
+less free VRAM (the desktop was using the GPU), so its expert cache held 9,672 of 10,240 slots and some experts were
+computed on another path, which rounds differently - documented Basalt behaviour ("pin the placement first"). Bitwise
+comparisons need the full expert cache (an idle GPU) or pinned placement (`--adapt-swaps 0 --expert-cache N`).
 
 Validation after phase 2 (clean build): ctest 99% passed, 2 failed out of 308 (`loader_test`, `path_utf8_test`,
 pre-existing); 20-chunk wikitext rows bitwise identical to the pre-phase-2 engine, and to each other over two runs.
+
+## Phase 3: WS-SEL, WS-HCS, WS-HCB, WS-MOE (WORKSTREAMS-perf2.md)
+
+Merged, each bitwise the same as the path it replaces (its own old-vs-new tests), each with a runtime switch back:
+
+| Workstream | Change | Switch to the old path | Measured by the workstream |
+| --- | --- | --- | --- |
+| WS-SEL | exact block selection through group maxima (prompt) | `BASALT_QSA_ADA_SEL=old` | selection per chunk 1.43x (32k) to 2.13x (1M) faster |
+| WS-HCS | three-kernel decode hc read (finish stage removed) | `BASALT_HC_READ=old` | 9.07 -> 7.04 us hot, 9.92 -> 9.26 us cold at T=1 |
+| WS-HCB | one hc read per verify window instead of one per token | `BASALT_HC_WINDOW=token` | 80 reads of a 4-token window 2.42 -> 0.80 ms (cold) |
+| WS-MOE | prompt experts: activations quantized once per token, SwiGLU straight to q8_1, MMQ gate/up with cp.async | `BASALT_ADA_MMQ=0` | expert layer 10-14% faster at 1k-16k tokens a chunk |
+
+End-to-end gates on a clean build (idle GPU, full expert cache):
+- ctest: 99% passed, 2 failed out of 312 (`loader_test`, `path_utf8_test`, pre-existing).
+- Wikitext 20 chunks: rows bitwise identical to the pre-phase-2 engine with every new path on, with every one off, and
+  with each one alone; also beside a concurrent GPU load. Verify widths 1 / 3 / 7: bitwise identical.
+- 202k-token prompt, 300 greedy tokens, placement pinned (`--adapt-swaps 0 --expert-cache 8192`): output identical
+  with every new path on and every one off. Prompt 12,368 -> 14,963 tok/s (+21%), generation 266.6 -> 355.4 tok/s (+33%).
+  Unpinned (full adaptive placement): 14,189 -> 17,217 tok/s and 280 -> 379 tok/s.
