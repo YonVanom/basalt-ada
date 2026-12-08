@@ -65,6 +65,14 @@ __device__ __forceinline__ unsigned ld_u32(unsigned addr) {
     asm volatile("ld.shared.u32 %0, [%1];\n" : "=r"(v) : "r"(addr));
     return v;
 }
+// cp.async with a source size: 0 bytes read (a key past the selection) fills the 16 or 4 bytes with zeros, as
+// split_d's explicit zero stores do, without a branch
+__device__ __forceinline__ void cp16z(void* dst, const void* src, bool valid) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(saddr(dst)), "l"(src), "r"(valid ? 16 : 0));
+}
+__device__ __forceinline__ void cp4z(void* dst, const void* src, bool valid) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(saddr(dst)), "l"(src), "r"(valid ? 4 : 0));
+}
 __device__ __forceinline__ void cp_wait1() { asm volatile("cp.async.wait_group 1;\n" ::); }
 // two int8 codes (low byte the first) times their FP16 scales: split_d's expand, two values at a time
 __device__ __forceinline__ unsigned dec2(unsigned two, __half2 sc2) {
@@ -151,15 +159,10 @@ __global__ void __launch_bounds__(256, 2)
         for (int j = 0; j < 4; ++j) {
             const int k = j * 4 + (lane >> 3), c = lane & 7;
             const int r = __shfl_sync(0xffffffffu, rows, k);
-            uint8_t* dst = base + k * 128 + ((c ^ (k & 7)) * 16);
-            if (r >= 0) cp16(dst, codes + (size_t) r * 256 + slice * 128 + c * 16);
-            else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+            cp16z(base + k * 128 + ((c ^ (k & 7)) * 16), codes + (size_t) max(r, 0) * 256 + slice * 128 + c * 16, r >= 0);
         }
-        if (lane < 16) {
-            uint16_t* dst = (key ? wm.ks : wm.vs) + lane * 2;
-            if (rows >= 0) cp4(dst, sc + (size_t) rows * 4 + slice * 2);
-            else *reinterpret_cast<unsigned*>(dst) = 0u;
-        }
+        if (lane < 16)
+            cp4z((key ? wm.ks : wm.vs) + lane * 2, sc + (size_t) max(rows, 0) * 4 + slice * 2, rows >= 0);
     };
 
     float acc[8][4];
