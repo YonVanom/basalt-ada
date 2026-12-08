@@ -3,6 +3,7 @@
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/kernels/gdn_window.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -10,6 +11,12 @@
 
 namespace basalt::core {
 using namespace verify_detail;
+#if BASALT_ADA
+// Ada (sm_89): dec_gdn_rec runs one block per value head (no clusters); from this many rows the split kernel's four
+// blocks per head plus dec_gdn_rec_norm are faster on an RTX 4090 (A3B, us per layer: T=1 5.5 vs 7.3, T=2 7.3 vs 8.3,
+// T=3 9.3 vs 9.3, T=8 19.5 vs 15.3).  Both write the same bits (gdn_window_steps_test).
+constexpr int kAdaSplitRows = 3;
+#endif
 
 bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, bool gs_split) {
     using namespace basalt::kernels;
@@ -117,6 +124,14 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
         ra.early_trigger = pdl;   // PDL2: the out projection stages its weights
+#if BASALT_ADA
+        if (!v_.batch_rec_ && n >= kAdaSplitRows) {   // the raw output through y_, then the norm (z is ready)
+            ra.o = v_.y_;
+            PdlScope pr(pdl);
+            dec_gdn_rec_split(ra, n, cs);
+            dec_gdn_rec_norm(ra, n, cs);
+        } else
+#endif
         {
             PdlScope pr(pdl);
             rec(ra);
@@ -176,6 +191,13 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         } else {
             dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
             for (int i = 3; i <= 5; ++i) stamp(l, i);
+#if BASALT_ADA
+            if (n >= kAdaSplitRows) {
+                ra.o = v_.y_;
+                dec_gdn_rec_split(ra, n, cs);
+                dec_gdn_rec_norm(ra, n, cs);
+            } else
+#endif
             dec_gdn_rec(ra, n, cs);
             stamp(l, 6);
             out_proj();
