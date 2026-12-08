@@ -13,7 +13,9 @@
 //   gdn_chunk_parity --bench         and the timings at T = 4096, 16384 and 32768 (one layer), old and new alternating
 #include "basalt/kernels/gdn_prompt.hpp"
 
+#if defined(GDN_CHUNK_PARITY_A3B)
 #include <cuda_bf16.h>
+#endif
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
