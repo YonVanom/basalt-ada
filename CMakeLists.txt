@@ -2971,7 +2971,7 @@ if(BUILD_TESTING)
 endif()
 
 # ---- Ada (sm_89) port: each workstream's tests and Ada-only rules (docs/ada-port/WORKSTREAMS.md) ----
-if(BASALT_CUDA_CC STREQUAL "89")
+if(BASALT_CUDA_CC STREQUAL "89" AND BUILD_TESTING)   # the fragments hold tests only
   foreach(_ada_ws fp8 i8 gdn fp4 integration hcf attn)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ada/${_ada_ws}.cmake)
   endforeach()
