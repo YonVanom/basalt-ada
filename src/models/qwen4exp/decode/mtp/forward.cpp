@@ -1,6 +1,10 @@
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/q80_screen.hpp"
+#include "basalt/core/cuda_cc.hpp"   // BASALT_ADA (last: in a Blackwell build it adds only its own declarations)
+#if BASALT_ADA
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
+#endif
 
 namespace basalt::core {
 
@@ -315,6 +319,24 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             hc_fused_read(h, cs);
             pscope_off();
         } else {
+#if BASALT_ADA
+            // Ada (WS-HCB): with FP8 rows (the 2048-wide shape) gr_read is the one-token hc_fp8_mix_read, the read
+            // fused_gr_read_multi gives each token there; it takes the rows as one window read (same bits; per token
+            // with BASALT_HC_WINDOW=token)
+            const uint16_t* mix_down = hc("hyper_connection_mixer.input_mix_weight_down.weight");
+            if (T > 1 && basalt::kernels::hc_fp8_mix_has(mix_down)) {
+                std::vector<FusedGrArgs> fa((size_t) T);
+                for (int t = 0; t < T; ++t) {
+                    fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
+                    fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
+                    fa[t].w_down = mix_down;
+                    fa[t].w_up = hc("hyper_connection_mixer.input_mix_weight_up.weight");
+                    fa[t].w_inject = nullptr; fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
+                    fa[t].inject_out = dummy_inj_; fa[t].mixed = sample_ + t * N;
+                }
+                fused_gr_read_multi(fa.data(), T, xn_, cs);
+            } else
+#endif
             for (int t = 0; t < T; ++t)
                 gr_read(R_ + (size_t) t * HC * N, f32("hyper_connection_mixer.hc_norm.weight"),
                         hc("hyper_connection_mixer.input_mix_weight_down.weight"),
