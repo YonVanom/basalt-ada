@@ -156,6 +156,49 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // allows: the scores scratch (sel_batch rows of max_blocks) holds proportionally more queries a call, so a short
     // context scores and selects wide windows (full grids, few launches) where a long one keeps its rows.  Every
     // kernel takes the row stride as a parameter and writes only below the query's own block count: the ids do not change.
+#if BASALT_ADA
+    // Ada (WS-SEL, docs/ada-port/STATUS-sel.md): the pooled keys rounded to BF16 once, the BF16 scores with each query's
+    // 8- and 64-block group maxima, then the top-k through the groups (qsa_block_topk_groups: the ids of
+    // qsa_block_topk_part, cell for cell). The scores scratch holds the BF16 keys, then a window's rows and its group
+    // maxima; the rows are read only where the groups lead, so the windows are as large as it holds (the scorer reads
+    // every key once a window). BASALT_QSA_ADA_SEL=old (read at each call) runs the path below.
+    const char* ada_sel_env = std::getenv("BASALT_QSA_ADA_SEL");
+    bool ada_sel = !(ada_sel_env && std::strcmp(ada_sel_env, "old") == 0) && tp_nbid + 1 <= basalt::kernels::kQsaGroupsMaxBlocks &&
+                   basalt::kernels::qsa_block_scores_bf16_ready(s);
+    if (ada_sel) {
+        const int64_t stride = (std::min<int64_t>(m.max_blocks, tp_nbid + 2) + 63) / 64 * 64;
+        const uint64_t room = (uint64_t) m.sel_batch * (uint64_t) m.max_blocks * sizeof(float);
+        const uint64_t key_bytes = (basalt::kernels::qsa_pooled_bf16_bytes(tp_nbid) + 255) / 256 * 256;
+        const uint64_t per_row = (uint64_t) stride * sizeof(float) + basalt::kernels::qsa_block_groups_bytes(1, stride);
+        const int64_t win = room > key_bytes ? std::min<int64_t>((int64_t) ((room - key_bytes) / per_row) / 32 * 32,
+                                                                 ((int64_t) T + 31) / 32 * 32)
+                                             : 0;
+        uint16_t* keys16 = reinterpret_cast<uint16_t*>(m.sel_scores);
+        float* rows = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(m.sel_scores) + key_bytes);
+        uint32_t* groups = reinterpret_cast<uint32_t*>(rows + win * stride);
+        // the keys every window reads (blocks below the chunk's last n_bid: complete, final); FP32 staging otherwise
+        if (win < 32 || !basalt::kernels::qsa_pooled_bf16(st.idx_pooled, st.idx_pooled_stride, tp_nbid, s, keys16, m.cs))
+            keys16 = nullptr;
+        for (int64_t t0 = 0; ada_sel && t0 < T; t0 += win) {
+            const int64_t nb = std::min(win, T - t0);
+            const int32_t* steps0 = m.steps_dev + t0 * basalt::kernels::kStepCount;
+            const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * basalt::kernels::kStepCount +
+                                                                    basalt::kernels::kStepNBid)] + 1;
+            // both refuse only before a first window (geometry, room): a later window runs as the first did
+            ada_sel = win >= 32 &&
+                      basalt::kernels::qsa_block_scores_bf16_groups(st.idx_pooled, st.idx_pooled_stride, keys16,
+                                                                    m.q_idx + t0 * IDXQ, steps0, nb, stride, s, rows,
+                                                                    groups, m.cs, active) &&
+                      basalt::kernels::qsa_block_topk_groups(rows, groups, steps0, nb, stride, m.cap, s,
+                                                             m.sel_ids + t0 * m.cap, m.cs, active);
+            if (!ada_sel && t0 > 0) {
+                err = "prefill: the Ada block selection refused a window after the first";
+                return false;
+            }
+        }
+    }
+    if (!ada_sel) {
+#endif
     int64_t sel_win = m.sel_batch, sel_stride = m.max_blocks;
     if (basalt::kernels::qsa_block_scores_bf16_ready(s)) {
         const int64_t cols = std::min<int64_t>(m.max_blocks, (tp_nbid + 2 + 63) / 64 * 64);
@@ -233,6 +276,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             }
         }
     }
+#if BASALT_ADA
+    }
+#endif
     // debugging aid: BASALT_QSA_DUMP=path appends each chunk's selection (qsa layer, p0, T, cap, then T x cap ids) for a
     // comparison against another implementation's selected cells
     if (const char* dump = std::getenv("BASALT_QSA_DUMP")) {

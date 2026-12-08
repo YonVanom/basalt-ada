@@ -5,7 +5,10 @@
 // random codes and scales in pages of 4 cells, BF16 queries and gate halves, the o-projection's int8 plane bound (the
 // engine's call: qsa_prompt_attn_union_bf16, src/models/qwen4exp/prefill/qsa.cpp). Two parts, timed separately:
 //   select: qsa_block_scores_bf16 + qsa_block_topk_part over the chunk in windows of `win` queries (random indexer keys
-//           and queries: the chunk's selections are then nearly independent from one query to the next);
+//           and queries: the chunk's selections are then nearly independent from one query to the next), and in the
+//           same windows the WS-SEL path (qsa_pooled_bf16 once, then qsa_block_scores_bf16_groups +
+//           qsa_block_topk_groups a window), old and new alternating each rep, their ids compared. QSA_BENCH_WIN=n sets
+//           the window; BASALT_BENCH_K16=0 stages the new scorer's keys from FP32 (no BF16 copy);
 //   attn:   qsa_prompt_attn_union_bf16 on selections of a chosen shape:
 //             drift   the tail block, a recent window of 64 blocks, and 449 older blocks of which a fraction `drift`
 //                     (default 3%) is replaced from one query to the next (neighbours share most of their cells);
@@ -133,12 +136,21 @@ int run_ctx(int64_t ctx, int64_t T, int reps, const std::vector<std::string>& se
         const int64_t cols = std::min<int64_t>(max_blocks, (nbid_last + 2 + 63) / 64 * 64);
         int64_t win = 4096;
         while (win > 256 && (uint64_t) win * (uint64_t) cols * 4 > (1ull << 30)) win /= 2;
-        float* scores = g.take<float>((size_t) (win * cols));
+        if (const char* w = std::getenv("QSA_BENCH_WIN")) win = std::atoll(w);
+        // the Ada path (WS-SEL: qsa_block_scores_bf16_groups + qsa_block_topk_groups) in the same windows, rows of a
+        // multiple of 64 blocks and the group keys behind them; old and new alternate, their ids compared
+        const int64_t gstride = (cols + 63) / 64 * 64;
+        float* scores = g.take<float>((size_t) (win * gstride));
+        uint32_t* groups = g.take<uint32_t>(k::qsa_block_groups_bytes(win, gstride) / 4 + 1);
+        int32_t* ids_new = g.take<int32_t>((size_t) (T * cap));
+        // the keys rounded to BF16 once a chunk (timed with the scores; BASALT_BENCH_K16=0: staged from FP32)
+        uint16_t* keys16 = g.take<uint16_t>(k::qsa_pooled_bf16_bytes(nbid_last) / 2 + 8);
+        const bool k16 = !(std::getenv("BASALT_BENCH_K16") && std::getenv("BASALT_BENCH_K16")[0] == '0');
         const uint64_t part_bytes = k::qsa_block_topk_part_scratch_bytes(win, cols);
         void* part = part_bytes ? (void*) g.take<uint8_t>(part_bytes) : nullptr;
-        std::vector<double> t_sc, t_tk;
+        std::vector<double> t_sc, t_tk, t_nsc, t_ntk;
         for (int r = 0; r < reps + 1; ++r) {
-            double sc_ms = 0, tk_ms = 0;
+            double sc_ms = 0, tk_ms = 0, nsc_ms = 0, ntk_ms = 0;
             for (int64_t t0 = 0; t0 < T; t0 += win) {
                 const int64_t nb = std::min(win, T - t0);
                 const int32_t* st0 = d_steps + t0 * k::kStepCount;
@@ -158,13 +170,50 @@ int run_ctx(int64_t ctx, int64_t T, int reps, const std::vector<std::string>& se
                     }
                 });
             }
+            if (k16)
+                nsc_ms += time_ms([&] {
+                    if (!k::qsa_pooled_bf16(pooled, D, nbid_last, s, keys16, nullptr)) std::exit(2);
+                });
+            for (int64_t t0 = 0; t0 < T; t0 += win) {
+                const int64_t nb = std::min(win, T - t0);
+                const int32_t* st0 = d_steps + t0 * k::kStepCount;
+                const int64_t active = steps[(size_t) ((t0 + nb - 1) * k::kStepCount + k::kStepNBid)] + 1;
+                nsc_ms += time_ms([&] {
+                    if (!k::qsa_block_scores_bf16_groups(pooled, D, k16 ? keys16 : nullptr, q_idx + t0 * H * D, st0, nb,
+                                                         gstride, s, scores, groups, nullptr, active)) {
+                        std::fprintf(stderr, "qsa_block_scores_bf16_groups refused\n");
+                        std::exit(2);
+                    }
+                });
+                ntk_ms += time_ms([&] {
+                    if (!k::qsa_block_topk_groups(scores, groups, st0, nb, gstride, cap, s, ids_new + t0 * cap, nullptr,
+                                                  active)) {
+                        std::fprintf(stderr, "qsa_block_topk_groups refused\n");
+                        std::exit(2);
+                    }
+                });
+            }
             if (r == 0) continue;   // warm-up
             t_sc.push_back(sc_ms);
             t_tk.push_back(tk_ms);
+            t_nsc.push_back(nsc_ms);
+            t_ntk.push_back(ntk_ms);
         }
-        if (do_select)
-            std::printf("  select: block_scores_bf16 %.3f ms + topk_part %.3f ms per chunk (windows of %lld, %lld "
-                        "columns)\n", median(t_sc), median(t_tk), (long long) win, (long long) cols);
+        std::vector<int32_t> a((size_t) (T * cap)), b(a.size());
+        ck(cudaMemcpy(a.data(), d_sel_ids, a.size() * 4, cudaMemcpyDeviceToHost), "down");
+        ck(cudaMemcpy(b.data(), ids_new, b.size() * 4, cudaMemcpyDeviceToHost), "down");
+        int64_t differ = 0;
+        for (int64_t i = 0; i < T; ++i) {
+            const int64_t w = steps[(size_t) (i * k::kStepCount + k::kStepWidth)];
+            differ += std::memcmp(a.data() + i * cap, b.data() + i * cap, (size_t) w * 4) != 0;
+        }
+        if (do_select) {
+            const double o = median(t_sc) + median(t_tk), n = median(t_nsc) + median(t_ntk);
+            std::printf("  select old: block_scores_bf16 %.3f ms + topk_part %.3f ms = %.3f ms per chunk (windows of "
+                        "%lld, %lld columns)\n", median(t_sc), median(t_tk), o, (long long) win, (long long) cols);
+            std::printf("  select new: scores_groups %.3f ms + topk_groups %.3f ms = %.3f ms per chunk (%.2fx); ids of "
+                        "%lld queries differ\n", median(t_nsc), median(t_ntk), n, o / n, (long long) differ);
+        }
     }
     if (!do_attn) return 0;
 

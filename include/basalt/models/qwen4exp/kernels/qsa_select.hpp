@@ -62,6 +62,33 @@ bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, 
                          const QsaShapes& s, int32_t* ids, void* scratch, uint64_t scratch_bytes, void* stream,
                          int64_t active_blocks);
 
+#if BASALT_CUDA_CC == 89
+/// Ada (sm_89) port, WS-SEL: the prompt path's scores and top-k with group keys (docs/ada-port/STATUS-sel.md).
+/// qsa_block_scores_bf16_groups writes qsa_block_scores_bf16's scores (bit for bit, rows of `stride` floats, no tail
+/// block) and into `groups` (qsa_block_groups_bytes(nq, stride)) each query's largest score of every 8-block and
+/// every 64-block group of its complete blocks. qsa_block_topk_groups then selects through the groups (a group's key:
+/// its largest score, ties to the lower group): the K best 64-block groups hold the K best 8-block groups, and those
+/// the K best blocks, so it reads at most 8 K keys a level and gives qsa_block_topk_part's ids, cell for cell. The
+/// same `nq` and `stride` for both calls. `stride` a multiple of 64; false (nothing launched) for another geometry
+/// or a query of more than 4,352 64-block groups.
+/// The most complete blocks a query of qsa_block_topk_groups may have (4,352 64-block groups: 1,114,112 cells).
+constexpr int64_t kQsaGroupsMaxBlocks = 4352 * 64;
+uint64_t qsa_block_groups_bytes(int64_t nq, int64_t stride);
+/// `pooled16`: null, or the pooled keys as BF16 rows of idx_dim (qsa_pooled_bf16, 16-byte aligned) over every block
+/// the call reads (below its largest n_bid): the scores are the same, the keys are staged without rounding them again.
+bool qsa_block_scores_bf16_groups(const float* pooled, int64_t pooled_stride, const uint16_t* pooled16,
+                                  const float* q_idx, const int32_t* steps, int64_t nq, int64_t stride,
+                                  const QsaShapes& s, float* scores, uint32_t* groups, void* stream,
+                                  int64_t active_blocks);
+/// The pooled keys [0, n_blocks) rounded to BF16 as qsa_block_scores_bf16 rounds them (rows of idx_dim).
+uint64_t qsa_pooled_bf16_bytes(int64_t n_blocks);
+bool qsa_pooled_bf16(const float* pooled, int64_t pooled_stride, int64_t n_blocks, const QsaShapes& s, uint16_t* out,
+                     void* stream);
+bool qsa_block_topk_groups(const float* scores, const uint32_t* groups, const int32_t* steps, int64_t nq,
+                           int64_t stride, int64_t cap, const QsaShapes& s, int32_t* ids, void* stream,
+                           int64_t active_blocks);
+#endif
+
 /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream,
