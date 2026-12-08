@@ -742,9 +742,103 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
 //                           16-column tile) while its weight tiles load
 // The rank maximum is order-free (fmaxf over the absolute values), so the codes and scales are finish_small_down's.
 
+// combine_stream_encode with its constant operands (the norm gain, the injection rows) loaded before the residual
+// rows and their reduction, and extra CTAs that pull the down product's rows and then the up product's into L2: the
+// same arithmetic in the same order
+constexpr int kShortCombinePrefetchCtas = 16;
+
+__device__ __forceinline__ Bf16x8Pack normalize8_gain(const float (&v)[8], float4 g0, float4 g1, float inverse) {
+    const float w[8]{g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+    Bf16x8Pack r;
+#pragma unroll
+    for (int p = 0; p < 4; ++p)
+        r.pair[p] = __floats2bfloat162_rn(v[2 * p] * inverse * w[2 * p], v[2 * p + 1] * inverse * w[2 * p + 1]);
+    return r;
+}
+
+template <class S, Mode M, bool Inject>
+__global__ __launch_bounds__(256) void combine_short_ada(Inputs o, const Bf* weight, std::uint8_t* codes,
+                                                         float* controls, Bf* normalized, const std::uint8_t* up_rows) {
+    constexpr int H = S::kWidth, Parts = S::kSegmentPartitions, LocalParts = Parts / 4;
+    static_assert(Parts >= 4 && Parts <= 32);
+    constexpr int WarpsPerPart = 8 / LocalParts;
+    if ((int) blockIdx.x >= o.columns * 4) {
+        const int thread = ((int) blockIdx.x - o.columns * 4) * 256 + (int) threadIdx.x;
+        const int threads = ((int) gridDim.x - o.columns * 4) * 256;
+        if (o.prefetch != nullptr) prefetch_l2_spread(o.prefetch, (std::size_t) S::kRank * S::kTotal, thread, threads);
+        if (up_rows != nullptr) prefetch_l2_spread(up_rows, (std::size_t) S::kRank * S::kTotal, thread, threads);
+        return;
+    }
+    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32, t = blockIdx.x / 4, s = blockIdx.x % 4;
+    const int start = (t * 4 + s) * H + tid * 8;
+    const float4 g0 = load_vec<float4>(o.w_norm + s * H + tid * 8), g1 = load_vec<float4>(o.w_norm + s * H + tid * 8 + 4);
+    Bf16x8Pack iw[4];
+    if constexpr (Inject)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) iw[j] = load_vec<Bf16x8Pack>(weight + (j * 4 + s) * H + tid * 8);
+    float sum = 0;
+    const int row = t * 4 + s;
+    float v[8];
+    combine8<M>(o, t, row, tid * 8, v, sum, M != Mode::None || o.R_out != o.R ? o.R_out : nullptr);
+    __shared__ float sums[8], inverse, warp_maxima[8], warp_dots[4][8], segment_scales[LocalParts];
+    sum = block_reduce_sum<256>(sum, sums);
+    if (tid == 0) inverse = rsqrtf(sum * (1.F / H) + o.epsilon);
+    __syncthreads();
+    const Bf16x8Pack xn = normalize8_gain(v, g0, g1, inverse);
+    store_vec(normalized + start, load_vec<uint4>(&xn));
+    float2 x[4];
+    float maximum = 0;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        x[p] = __bfloat1622float2(xn.pair[p]);
+        maximum = fmaxf(maximum, fmaxf(fabsf(x[p].x), fabsf(x[p].y)));
+    }
+    if constexpr (Inject) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float a = 0;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                auto y = __bfloat1622float2(iw[j].pair[p]);
+                a = fmaf(x[p].x, y.x, a);
+                a = fmaf(x[p].y, y.y, a);
+            }
+            a = warp_reduce_sum(a);
+            if (lane == 0) warp_dots[j][warp] = a;
+        }
+    }
+    maximum = warp_max(maximum);
+    if (lane == 0) warp_maxima[warp] = maximum;
+    __syncthreads();
+    const int part = warp / WarpsPerPart, idx = t * Parts + s * LocalParts + part;
+    if (warp % WarpsPerPart == 0) {
+        if (lane == 0) {
+            maximum = warp_maxima[warp];
+#pragma unroll
+            for (int i = 1; i < WarpsPerPart; ++i) maximum = fmaxf(maximum, warp_maxima[warp + i]);
+            controls[idx] = segment_scales[part] = maximum / 448.F;
+        }
+        if constexpr (Inject)
+            if (lane < 4) {
+                float a = warp_dots[lane][warp];
+#pragma unroll
+                for (int i = 1; i < WarpsPerPart; ++i) a += warp_dots[lane][warp + i];
+                controls[o.columns * Parts + idx * 4 + lane] = a;
+            }
+    }
+    __syncthreads();
+    const float inv = segment_scales[part] > 0 ? 1.F / segment_scales[part] : 0;
+    alignas(8) std::uint16_t bits[4];
+#pragma unroll
+    for (int p = 0; p < 4; ++p)
+        bits[p] = __nv_cvt_float2_to_fp8x2(make_float2(x[p].x * inv, x[p].y * inv), __NV_SATFINITE, __NV_E4M3);
+    store_vec(codes + start, load_vec<uint2>(bits));
+}
+
 // The ticket counters: one a (row block, column tile), zeroed once with the scratch and by each reduction's CTA.
 constexpr int kShortRowBlocks = G::kRank / 16;
 constexpr int kShortPrefetchCtas = 16;
+constexpr bool kShortUpPrefetch = true;   // the combine's extra CTAs pull the up rows too (else the down kernel's)
 // The FP32 rank vector is written in kLatentReplicas copies (kLatentStride floats apart), up CTA i reading copy
 // i % kLatentReplicas: every up CTA reads the whole vector, and one copy would be one hot spot in L2.
 constexpr int kLatentReplicas = 8;
@@ -1446,8 +1540,8 @@ void launch_short(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
         const auto submit = [&]<bool Inject>() {
             with_segments(m, [&]<class Sg, int>() {
                 // the caller's PdlScope says whether the read follows a kernel (and takes its plain launch here)
-                launch_pdl(combine_stream_encode<Sg, M, Inject>, dim3(m * G::kStreams + kPrefetchCtas), dim3(256), 0, stream,
-                           r.in, r.inject, s.codes, s.controls, s.normalized);
+                launch_pdl(combine_short_ada<Sg, M, Inject>, dim3(m * G::kStreams + kShortCombinePrefetchCtas), dim3(256), 0,
+                           stream, r.in, r.inject, s.codes, s.controls, s.normalized, kShortUpPrefetch ? r.up.codes : nullptr);
                 FP8_TMA_CUDA_CHECK(cudaGetLastError());
             });
         };
@@ -1463,7 +1557,7 @@ void launch_short(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
         constexpr auto kernel = down_short_ada<Sg, T>;
         const int bytes = prepare_shared<D::kSharedBytes, kernel, true>();
         // the first column row's extra CTAs pull the up product's rows into L2 (the other rows' return at once)
-        const dim3 grid(G::kRank / D::kRows * Sg::kSegmentPartitions + kShortPrefetchCtas, div_up(m, T));
+        const dim3 grid(G::kRank / D::kRows * Sg::kSegmentPartitions + (kShortUpPrefetch ? 0 : kShortPrefetchCtas), div_up(m, T));
         kernel<<<grid, D::kThreads, bytes, stream>>>(s.codes, r.down.codes,
                                                                 reinterpret_cast<const Bf*>(r.down.scales), s.controls, m,
                                                                 s.partials, s.values, r.inject_out, s.counters, r.up.codes);
