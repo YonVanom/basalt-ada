@@ -771,15 +771,36 @@ __global__ __launch_bounds__(256) void combine_short_ada(Inputs o, const Bf* wei
     }
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32, t = blockIdx.x / 4, s = blockIdx.x % 4;
     const int start = (t * 4 + s) * H + tid * 8;
-    const float4 g0 = load_vec<float4>(o.w_norm + s * H + tid * 8), g1 = load_vec<float4>(o.w_norm + s * H + tid * 8 + 4);
-    Bf16x8Pack iw[4];
-    if constexpr (Inject)
-#pragma unroll
-        for (int j = 0; j < 4; ++j) iw[j] = load_vec<Bf16x8Pack>(weight + (j * 4 + s) * H + tid * 8);
     float sum = 0;
     const int row = t * 4 + s;
+    // combine8, its loads first: the row's, then the constants (they queue behind the row's, which the reduction needs
+    // first; on the 4090 an SM fills from L2 at about 40 bytes a cycle), then its arithmetic and store
     float v[8];
-    combine8<M>(o, t, row, tid * 8, v, sum, M != Mode::None || o.R_out != o.R ? o.R_out : nullptr);
+    {
+        const float* in = o.R + (std::int64_t) row * H + tid * 8;
+        const float4 lo = load_vec<float4>(in), hi = load_vec<float4>(in + 4);
+        v[0] = lo.x; v[1] = lo.y; v[2] = lo.z; v[3] = lo.w; v[4] = hi.x; v[5] = hi.y; v[6] = hi.z; v[7] = hi.w;
+    }
+    float b[8], gate = 0;
+    if constexpr (M != Mode::None) {
+        block8<M>(o, t, tid * 8, b);
+        gate = gate_of(o, row);
+    }
+    const float4 g0 = load_ldg<float4>(o.w_norm + s * H + tid * 8), g1 = load_ldg<float4>(o.w_norm + s * H + tid * 8 + 4);
+    uint4 iw[4];
+    if constexpr (Inject)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) iw[j] = load_ldg<uint4>(weight + (j * 4 + s) * H + tid * 8);
+    if constexpr (M != Mode::None) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = fmaf(b[i], gate, v[i]);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sum += v[i] * v[i];
+    if (float* dest = M != Mode::None || o.R_out != o.R ? o.R_out : nullptr; dest != nullptr) {
+        store_vec(dest + (std::int64_t) row * H + tid * 8, make_float4(v[0], v[1], v[2], v[3]));
+        store_vec(dest + (std::int64_t) row * H + tid * 8 + 4, make_float4(v[4], v[5], v[6], v[7]));
+    }
     __shared__ float sums[8], inverse, warp_maxima[8], warp_dots[4][8], segment_scales[LocalParts];
     sum = block_reduce_sum<256>(sum, sums);
     if (tid == 0) inverse = rsqrtf(sum * (1.F / H) + o.epsilon);
@@ -799,7 +820,7 @@ __global__ __launch_bounds__(256) void combine_short_ada(Inputs o, const Bf* wei
             float a = 0;
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
-                auto y = __bfloat1622float2(iw[j].pair[p]);
+                auto y = __bfloat1622float2(load_vec<Bf16x8Pack>(&iw[j]).pair[p]);
                 a = fmaf(x[p].x, y.x, a);
                 a = fmaf(x[p].y, y.y, a);
             }
