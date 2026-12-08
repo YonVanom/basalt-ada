@@ -1,4 +1,5 @@
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "expert_plan.hpp"
@@ -423,7 +424,17 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                 }
             }
             ar_forced_ = diagnostics().zero_doorbell;
+#if BASALT_ADA
+            // sm_89: the all-resident (zero-doorbell) windows run the tile experts (expert_tile.cuh / expert_tma.cuh),
+            // TMA + FP4 kernels with no Ada body. An Ada build keeps the doorbell graph with the device-planned glue and
+            // dp4a experts, as when some experts are out of VRAM, so a resident model takes the tested Ada path.
+            if ((all_ok || ar_forced_) && !g.dense())
+                basalt::log::info("basalt verify", "every expert is resident; sm_89 keeps the doorbell graph (no tile experts)");
+            ar_forced_ = false;
+            all_resident_ = false;
+#else
             all_resident_ = all_ok || ar_forced_;
+#endif
         }
     }
     device_plan_ = false;
