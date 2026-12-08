@@ -13,6 +13,9 @@
 //   gdn_chunk_parity --bench         and the timings at T = 4096, 16384 and 32768 (one layer), old and new alternating
 #include "basalt/kernels/gdn_prompt.hpp"
 
+#if defined(GDN_CHUNK_PARITY_A3B)
+#include <cuda_bf16.h>
+#endif
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -26,7 +29,11 @@
 
 namespace {
 
+#if defined(GDN_CHUNK_PARITY_A3B)   // Ada port: the Qwen4-35B-A3B geometry (gdn_chunk_parity_a3b)
+constexpr int S = 128, HK = 16, HV = 32, C = 8192;
+#else
 constexpr int S = 128, HK = 16, HV = 48, C = 10240;
+#endif
 constexpr float EPS = 1e-6f;
 
 void ck(cudaError_t e, const char* what) {
@@ -140,8 +147,12 @@ __global__ void __launch_bounds__(GDN_WC * 8) gdn_rec_wl_kernel(float* __restric
 #pragma unroll
                 for (int j = 0; j < VPK; ++j) o[j] += __shfl_xor_sync(0xffffffffu, o[j], x);
             if (rg < VPK)   // row group j writes value head j's output
+#if defined(GDN_CHUNK_PARITY_A3B)
+                oc_out[t * HV * S + (qh + rg * HK) * S + col] = (rg == 0 ? o[0] : o[1]) * rsqrtf((float) S);
+#else
                 oc_out[t * HV * S + (qh + rg * HK) * S + col] =
                     (rg == 0 ? o[0] : rg == 1 ? o[1] : o[2]) * rsqrtf((float) S);
+#endif
         }
     }
 #pragma unroll
@@ -284,7 +295,11 @@ struct Bufs {
         y = dalloc<float>((size_t) T * HV * S);
         yb = dalloc<uint16_t>((size_t) T * HV * S);
         y16 = dalloc<uint16_t>((size_t) T * HV * S);
+#if defined(GDN_CHUNK_PARITY_A3B)
+        ck(cudaMalloc(&work, basalt::kernels::gdn_work_bytes(T, HV) + 256), "work");
+#else
         ck(cudaMalloc(&work, basalt::kernels::gdn_work_bytes(T) + 256), "work");
+#endif
     }
     ~Bufs() { cudaFree(state); cudaFree(hist); cudaFree(y); cudaFree(yb); cudaFree(y16); cudaFree(work); }
 };
@@ -296,8 +311,13 @@ void run_old(const Inputs& in, Bufs& b, int64_t T) {
 void run_new(const Inputs& in, Bufs& b, int64_t T) {
     ck(cudaMemcpy(b.state, in.state0, (size_t) S * HV * S * 4, cudaMemcpyDeviceToDevice), "state");
     ck(cudaMemcpy(b.hist, in.hist0, (size_t) C * 3 * 4, cudaMemcpyDeviceToDevice), "history");
+#if defined(GDN_CHUNK_PARITY_A3B)
+    basalt::kernels::gdn_recurrence(b.state, b.hist, in.qkv, in.conv_w, in.gate, in.beta, in.z, in.gamma, EPS, b.work, b.yb,
+                                    b.y16, T, nullptr, basalt::kernels::GdnGate::Sigmoid, nullptr, nullptr, nullptr, HV);
+#else
     basalt::kernels::gdn_recurrence(b.state, b.hist, in.qkv, in.conv_w, in.gate, in.beta, in.z, in.gamma, EPS, b.work, b.yb,
                                     b.y16, T, nullptr);
+#endif
 }
 
 struct Err {
@@ -380,7 +400,11 @@ int check(int64_t T, uint64_t seed, int mode = 0) {
     // CPU reference for three heads (one per value-head group)
     const auto h = down(in.h, (size_t) T * C), gate = down(in.gate, (size_t) T * HV), beta = down(in.beta, (size_t) T * HV),
                st0 = down(in.state0, st_n);
+#if defined(GDN_CHUNK_PARITY_A3B)
+    const std::vector<int> heads = mode ? std::vector<int>{0, 1, 17, 31} : std::vector<int>{0, 17, 31};
+#else
     const std::vector<int> heads = mode ? std::vector<int>{0, 1, 17, 47} : std::vector<int>{0, 17, 47};
+#endif
     for (int head : heads) {
         std::vector<double> ro, rs;
         cpu_head(h, gate, beta, st0, head, T, ro, rs);
@@ -408,11 +432,19 @@ int check(int64_t T, uint64_t seed, int mode = 0) {
         const auto hist_one = down(n.hist, (size_t) C * 3);
         ck(cudaMemcpy(n.state, in.state0, st_n * 4, cudaMemcpyDeviceToDevice), "state");
         ck(cudaMemcpy(n.hist, in.hist0, (size_t) C * 3 * 4, cudaMemcpyDeviceToDevice), "history");
+#if defined(GDN_CHUNK_PARITY_A3B)
+        basalt::kernels::gdn_recurrence(n.state, n.hist, in.qkv, in.conv_w, in.gate, in.beta, in.z, in.gamma, EPS, n.work, n.yb,
+                                        n.y16, T1, nullptr, basalt::kernels::GdnGate::Sigmoid, nullptr, nullptr, nullptr, HV);
+        basalt::kernels::gdn_recurrence(n.state, n.hist, in.qkv + T1 * C, in.conv_w, in.gate + T1 * HV, in.beta + T1 * HV,
+                                        in.z + T1 * HV * S, in.gamma, EPS, n.work, n.yb + T1 * HV * S, n.y16 + T1 * HV * S,
+                                        T - T1, nullptr, basalt::kernels::GdnGate::Sigmoid, nullptr, nullptr, nullptr, HV);
+#else
         basalt::kernels::gdn_recurrence(n.state, n.hist, in.qkv, in.conv_w, in.gate, in.beta, in.z, in.gamma, EPS, n.work, n.yb,
                                         n.y16, T1, nullptr);
         basalt::kernels::gdn_recurrence(n.state, n.hist, in.qkv + T1 * C, in.conv_w, in.gate + T1 * HV, in.beta + T1 * HV,
                                         in.z + T1 * HV * S, in.gamma, EPS, n.work, n.yb + T1 * HV * S, n.y16 + T1 * HV * S,
                                         T - T1, nullptr);
+#endif
         ck(cudaDeviceSynchronize(), "split");
         const auto ys = down_bf16(n.yb, y_n), ss = down(n.state, st_n);
         if (down(n.hist, (size_t) C * 3) != hist_one) {
@@ -425,6 +457,63 @@ int check(int64_t T, uint64_t seed, int mode = 0) {
     }
     return fails;
 }
+
+#if defined(GDN_CHUNK_PARITY_A3B)
+__global__ void to_bf16(const float* __restrict__ x, uint16_t* __restrict__ xb, float* __restrict__ xr, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const __nv_bfloat16 b = __float2bfloat16_rn(x[i]);
+        xb[i] = __bfloat16_as_ushort(b);
+        xr[i] = __bfloat162float(b);
+    }
+}
+// gdn_recurrence_bf16 (the qwen4exp prompt chunk's call: BF16 qkv and z) on the inputs rounded to BF16, against the CPU
+// reference of the same rounded inputs; and the conv history it leaves (the last three rounded rows), exactly
+int check_bf16(int64_t T, uint64_t seed) {
+    Inputs in(T, seed);
+    const size_t st_n = (size_t) S * HV * S, y_n = (size_t) T * HV * S;
+    uint16_t *qb = dalloc<uint16_t>((size_t) T * C), *zb = dalloc<uint16_t>(y_n), *yn16 = dalloc<uint16_t>(y_n);
+    float *qr = dalloc<float>((size_t) T * C), *zr = dalloc<float>(y_n), *rowmax = dalloc<float>((size_t) T);
+    to_bf16<<<1024, 256>>>(in.qkv, qb, qr, T * C);
+    to_bf16<<<1024, 256>>>(in.z, zb, zr, (int64_t) y_n);
+    gdn_conv_ref_kernel<<<C / 128, 128>>>(in.hist0, qr, in.conv_w, in.h, T);   // the reference's conv output
+    Bufs b(T);
+    ck(cudaMemcpy(b.state, in.state0, st_n * 4, cudaMemcpyDeviceToDevice), "state");
+    ck(cudaMemcpy(b.hist, in.hist0, (size_t) C * 3 * 4, cudaMemcpyDeviceToDevice), "history");
+    basalt::kernels::gdn_recurrence_bf16(b.state, b.hist, qb, in.conv_w, in.gate, in.beta, zb, in.gamma, EPS, b.work, b.yb, T,
+                                         nullptr, basalt::kernels::GdnGate::Sigmoid, nullptr, nullptr, yn16, rowmax, HV);
+    ck(cudaDeviceSynchronize(), "bf16 run");
+    const auto yn = down_bf16(b.yb, y_n), sn = down(b.state, st_n), h = down(in.h, (size_t) T * C),
+               gate = down(in.gate, (size_t) T * HV), beta = down(in.beta, (size_t) T * HV), st0 = down(in.state0, st_n);
+    int fails = 0;
+    const auto hist = down(b.hist, (size_t) C * 3), h0 = down(in.hist0, (size_t) C * 3), q = down(qr, (size_t) T * C);
+    bool hist_ok = true;
+    for (int c = 0; c < C; ++c)
+        for (int j = 0; j < 3; ++j) {
+            const int64_t t = T - 3 + j;
+            hist_ok = hist_ok && hist[(size_t) c * 3 + j] == (t >= 0 ? q[(size_t) t * C + c] : h0[(size_t) c * 3 + (size_t) (t + 3)]);
+        }
+    fails += !hist_ok;
+    std::printf("T=%-6lld BF16 activations: conv history %s\n", (long long) T, hist_ok ? "exact" : "DIFF FAIL");
+    for (int head : {0, 17, 31}) {
+        std::vector<double> ro, rs;
+        cpu_head(h, gate, beta, st0, head, T, ro, rs);
+        std::vector<float> ynh((size_t) T * S), snh((size_t) S * S);
+        for (int64_t t = 0; t < T; ++t)
+            for (int c = 0; c < S; ++c) ynh[(size_t) t * S + c] = yn[((size_t) t * HV + head) * S + c];
+        for (int r = 0; r < S; ++r)
+            for (int c = 0; c < S; ++c) snh[(size_t) r * S + c] = sn[(size_t) r * HV * S + (size_t) head * S + c];
+        const Err a = compare(ynh.data(), ro.data(), ro.size()), e = compare(snh.data(), rs.data(), rs.size());
+        const bool ok = std::isfinite(a.rms) && a.rms < kRms && a.worst < kWorst && std::isfinite(e.rms) && e.rms < kRms &&
+                        e.worst < kWorst;
+        g_worst_seen = std::max(g_worst_seen, std::max(a.worst, e.worst));
+        fails += !ok;
+        std::printf("         head %2d vs CPU double: output %.2e/%.2e state %.2e/%.2e%s\n", head, a.rms, a.worst, e.rms, e.worst,
+                    ok ? "" : " FAIL");
+    }
+    for (void* p : {(void*) qb, (void*) zb, (void*) yn16, (void*) qr, (void*) zr, (void*) rowmax}) cudaFree(p);
+    return fails;
+}
+#endif
 
 float median(std::vector<float> v) {
     std::sort(v.begin(), v.end());
@@ -450,8 +539,14 @@ void bench(int64_t T) {
                 gdn_rec_wl_kernel<<<HK * GDN_WNCB, GDN_WC * 8>>>(b.state, in.hn, in.gate, in.beta, b.y, T);
                 gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S>>>(in.z, in.gamma, EPS, b.y, b.y16);
             } else {
+#if defined(GDN_CHUNK_PARITY_A3B)
+                basalt::kernels::gdn_recurrence(b.state, b.hist, in.qkv, in.conv_w, in.gate, in.beta, in.z, in.gamma, EPS,
+                                                b.work, b.yb, b.y16, T, nullptr, basalt::kernels::GdnGate::Sigmoid, nullptr,
+                                                nullptr, nullptr, HV);
+#else
                 basalt::kernels::gdn_recurrence(b.state, b.hist, in.qkv, in.conv_w, in.gate, in.beta, in.z, in.gamma, EPS,
                                                 b.work, b.yb, b.y16, T, nullptr);
+#endif
             }
             cudaEventRecord(e1);
             ck(cudaEventSynchronize(e1), "timed");
@@ -461,10 +556,42 @@ void bench(int64_t T) {
         }
     const float r0 = median(tm[0]), r1 = median(tm[1]);
     // the chunked form's tensor-core work per layer: 48 heads x T x (K S, Q S, K^T Delta: 3 x 2 x 128 x 128)
+#if defined(GDN_CHUNK_PARITY_A3B)   // 32 value heads, 30 GDN layers
+    const double tf = (double) HV * (double) T * 3 * 2 * 128 * 128 * 1e-12;
+    std::printf("  T = %6lld one layer: old (l2 + recurrence + norm) %7.2f ms, new (prepare + chunks + norm) %7.2f ms  "
+                "%.2fx; x30 layers: %.0f -> %.0f ms (%.1f TFLOP/s on the state products)\n",
+                (long long) T, r0, r1, r0 / r1, 30 * r0, 30 * r1, tf / (r1 * 1e-3));
+#else
     const double tf = 48.0 * (double) T * 3 * 2 * 128 * 128 * 1e-12;
     std::printf("  T = %6lld one layer: old (l2 + recurrence + norm) %7.2f ms, new (prepare + chunks + norm) %7.2f ms  "
                 "%.2fx; x36 layers: %.0f -> %.0f ms (%.1f TFLOP/s on the state products)\n",
                 (long long) T, r0, r1, r0 / r1, 36 * r0, 36 * r1, tf / (r1 * 1e-3));
+#endif
+#if defined(GDN_CHUNK_PARITY_A3B)
+    {   // the qwen4exp prompt chunk's call: BF16 qkv and z, the norm into an int8 plane (codes + per-token scales)
+        uint16_t *qb = dalloc<uint16_t>((size_t) T * C), *zb = dalloc<uint16_t>((size_t) T * HV * S);
+        float *qr = dalloc<float>((size_t) T * C), *zr = dalloc<float>((size_t) T * HV * S), *scales = dalloc<float>((size_t) T);
+        int8_t* codes = dalloc<int8_t>((size_t) T * HV * S);
+        to_bf16<<<1024, 256>>>(in.qkv, qb, qr, T * C);
+        to_bf16<<<1024, 256>>>(in.z, zb, zr, T * HV * S);
+        std::vector<float> tb;
+        for (int i = 0; i < warm + rounds; ++i) {
+            ck(cudaMemcpy(b.hist, in.hist0, (size_t) C * 3 * 4, cudaMemcpyDeviceToDevice), "history");
+            cudaEventRecord(e0);
+            basalt::kernels::gdn_recurrence_bf16(b.state, b.hist, qb, in.conv_w, in.gate, in.beta, zb, in.gamma, EPS, b.work, b.yb,
+                                                 T, nullptr, basalt::kernels::GdnGate::Sigmoid, nullptr, nullptr, nullptr, nullptr,
+                                                 HV, codes, scales);
+            cudaEventRecord(e1);
+            ck(cudaEventSynchronize(e1), "timed");
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, e0, e1);
+            if (i >= warm) tb.push_back(ms);
+        }
+        std::printf("  T = %6lld one layer, BF16 activations + int8 plane (the prompt chunk's call): %7.3f ms; x30 GDN layers: "
+                    "%.1f ms\n", (long long) T, median(tb), 30 * median(tb));
+        for (void* p : {(void*) qb, (void*) zb, (void*) qr, (void*) zr, (void*) scales, (void*) codes}) cudaFree(p);
+    }
+#endif
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
 }
@@ -483,13 +610,28 @@ int main(int argc, char** argv) {
     std::printf("gdn_chunk_parity on %s (sm_%d%d), seed %llu\n", p.name, p.major, p.minor, (unsigned long long) seed);
     int fails = 0;
     if (do_bench) {
+#if defined(GDN_CHUNK_PARITY_A3B)
+        for (int64_t T : {512, 1024, 2048, 4096, 16384}) bench(T);
+#else
         for (int64_t T : {4096, 16384, 32768}) bench(T);
+#endif
     } else {
+#if defined(GDN_CHUNK_PARITY_A3B)
+        // chunk lengths 1 .. 4096 with odd tails (off the 16-token grid), the decay's extremes, a whole production chunk,
+        // and the BF16 activations the qwen4exp prompt path passes
+        for (int64_t T : {1, 2, 3, 5, 7, 15, 16, 17, 31, 33, 100, 255, 1000, 1023, 2047, 4095, 4096, 4099})
+            fails += check(T, seed + (uint64_t) T);
+        for (int64_t T : {17, 100, 1000, 4099}) fails += check(T, seed + (uint64_t) T, 1);
+        fails += check(32768, seed + 32768);
+        fails += check(32768, seed + 32769, 1);
+        for (int64_t T : {1, 2, 17, 1000, 4096, 4099}) fails += check_bf16(T, seed + 2 * (uint64_t) T);
+#else
         for (int64_t T : {1, 5, 16, 17, 100, 1000, 4099}) fails += check(T, seed + (uint64_t) T);
         // the decay's extremes, and a whole production chunk in one call
         for (int64_t T : {100, 1000, 4099}) fails += check(T, seed + (uint64_t) T, 1);
         fails += check(32768, seed + 32768);
         fails += check(32768, seed + 32769, 1);
+#endif
         int ndev = 0;
         ck(cudaGetDeviceCount(&ndev), "devices");
         // the launch's shared-memory opt-in is per device: every other device must run it too
