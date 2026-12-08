@@ -354,14 +354,14 @@ void bench(const Dev& d, const std::vector<DevWeights>& sets, int reps, int pair
                 "c_k %d); util = the GPU's utilization before each pair (min..max %%)\n", kN, reps, pairs, kColdSets, CKP);
     std::printf("   T  mode   weights    old    new   new-old  ratio   util\n");
     for (int T : widths)
-        for (Mode mode : {Mode::Block, Mode::Parts})
+        for (Mode mode : {Mode::None, Mode::Block, Mode::Parts})
             for (int cold = 0; cold < 2; ++cold) {
                 if ((g_only_cold >= 0 && cold != g_only_cold) || (g_only_mode >= 0 && (int) mode != g_only_mode)) continue;
                 TimedGraph g[2];
                 for (int path : {kOld, kNew})
                     g[path - 1] = capture(g_st, kN, [&] {
                         for (int i = 0; i < kN; ++i)
-                            read_path(args(d, sets[cold ? i % kColdSets : 0], T, mode, true, false), path, g_st);
+                            read_path(args(d, sets[cold ? i % kColdSets : 0], T, mode, true, mode == Mode::None), path, g_st);
                     });
                 std::vector<double> v[2];
                 int umin = 1000, umax = -1;
@@ -443,7 +443,7 @@ int main_(int argc, char** argv) {
         else if (a == "--reps" && i + 1 < argc) reps = std::max(1, std::atoi(argv[++i]));
         else if (a == "--pairs" && i + 1 < argc) pairs = std::max(1, std::atoi(argv[++i]));
         else if (a == "--cold" && i + 1 < argc) g_only_cold = std::atoi(argv[++i]);
-        else if (a == "--mode" && i + 1 < argc) g_only_mode = std::string(argv[++i]) == "parts" ? 2 : 1;
+        else if (a == "--mode" && i + 1 < argc) g_only_mode = std::string(argv[++i]) == "parts" ? 2 : std::string(argv[i]) == "none" ? 0 : 1;
         else if (a == "--widths" && i + 1 < argc) {
             bench_widths.clear();
             for (const char* q = argv[++i]; *q;) {
