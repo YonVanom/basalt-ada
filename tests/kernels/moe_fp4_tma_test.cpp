@@ -16,6 +16,7 @@
 // hash of each case's H and output for comparing builds.  --bench: that routing timed, us a layer.  Exit 77 without a GPU.
 #include "basalt/ggml/ggml.h"
 #include "basalt/prefill/moe_fp4.hpp"
+#include "basalt/core/cuda_cc.hpp"   // BASALT_ADA: sm_89 runs the batch without TMA
 
 #include <cuda_runtime.h>
 
@@ -304,6 +305,16 @@ struct Run {
 
 // One layer as the prompt path runs it; `bf16`: the down product's BF16 rows (dm16), else FP32 rows; `reps` > 0: timed
 Run run_layer(const Routing& R, const Dev& x, const Dev& blobs, bool bf16, int reps = 0) {
+#if BASALT_ADA
+    // Ada port: no TMA kernels on sm_89 (tma_fits is false), so run_batch takes the Ada batch kernels and leaves FP32 down
+    // rows (dm16 unused, as expert_fp4.cpp sets it only where tma_fits holds); the BF16 rows are those rows rounded
+    if (bf16) {
+        Run r = run_layer(R, x, blobs, false, reps);
+        r.out16.resize(r.out32.size());
+        for (size_t i = 0; i < r.out32.size(); ++i) r.out16[i] = to_bf16(r.out32[i]);
+        return r;
+    }
+#endif
     const int64_t rows = R.rows();
     const size_t osz = bf16 ? 2 : 4;
     Dev bounds(((size_t) E + 1) * 4), ids((size_t) rows * 4), a4x(fp4::token_bytes(R.T, N)), gsx((size_t) R.T * 4);
@@ -559,6 +570,11 @@ void check_moved(const Routing& A, const Run& ra, const Routing& B, const Run& r
                               std::memcmp(&ra.h[(size_t) row * FF], &rb.h[(size_t) other * FF], FF * 2) == 0 &&
                               std::memcmp(&ra.out16[(size_t) row * N], &rb.out16[(size_t) other * N], N * 2) == 0;
             if (!same && bad++ == 0) fail("moved: expert " + std::to_string(e) + " row " + std::to_string(row) + " differs under the second routing");
+#if BASALT_ADA
+            // sm_89: the FP32 rows the BF16 ones were rounded from, bitwise too
+            if (same && std::memcmp(&ra.out32[(size_t) row * N], &rb.out32[(size_t) other * N], N * 4) != 0 && bad++ == 0)
+                fail("moved: expert " + std::to_string(e) + " row " + std::to_string(row) + " FP32 output differs under the second routing");
+#endif
         }
     }
     std::printf("  moved: %lld rows in other blocks, neighbours and batches, H and output bitwise -> %s\n", (long long) n,
@@ -577,10 +593,18 @@ int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+#if BASALT_ADA
+    if (fp4::tma_fits(N, FF)) {
+        std::printf("FAIL: %d / %d take the TMA kernels on sm_89\n", N, FF);
+        return 1;
+    }
+    std::printf("sm_89: run_batch on the Ada batch kernels (f16 MMA on the dequantized codes, no TMA, FP32 down rows)\n");
+#else
     if (!fp4::tma_fits(N, FF)) {
         std::printf("FAIL: %d / %d do not take the TMA kernels\n", N, FF);
         return 1;
     }
+#endif
     const std::vector<uint8_t> blobs = make_blobs(7);
     Dev dblobs(blobs.size());
     up(dblobs, blobs);

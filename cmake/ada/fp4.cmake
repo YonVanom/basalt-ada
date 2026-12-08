@@ -10,6 +10,10 @@ if(BUILD_TESTING)
   set_tests_properties(ada_e2m1_round_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   set_property(TEST ada_e2m1_round_test APPEND PROPERTY LABELS ada)
 
+  # not a test: the qwen4exp expert layer on MMQ and on the Ada FP4 kernels at 1,024 / 2,048 / 4,096-token chunks
+  add_executable(fp4_expert_bench tests/kernels/ada/fp4_expert_bench.cpp)
+  target_link_libraries(fp4_expert_bench PRIVATE prefill_fp4 mmq ${_gpu_runtime_target})
+
   if(BASALT_MODEL_QWEN4EXP)
     # every prompt chunk length (1,536 named) takes the MMQ expert route on sm_89 (prefill/layout.hpp FP4_MIN_TOKENS)
     add_executable(fp4_route_test tests/kernels/ada/fp4_route_test.cpp)

@@ -5,6 +5,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
+#include "basalt/core/cuda_cc.hpp"   // BASALT_ADA: no sm_89 body of the dense W4A4 product
 
 #include <cuda_runtime.h>
 
@@ -126,6 +127,12 @@ int bench();
 int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
+#if BASALT_ADA
+    // Ada port: the dense W4A4 product is TMA + FP4 block-scaled MMA; it has no sm_89 body (no model of this port uses
+    // it) and its entry points refuse an sm_89 build
+    std::printf("SKIP: fp4_dense has no sm_89 body (TMA and FP4 block-scaled MMA are sm_120 only)\n");
+    return 77;
+#endif
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench();
 
     const int64_t R = 512, K = 1280, T = 1100, T2 = 1000;   // R a multiple of 256: the SwiGLU output is quantized again
