@@ -660,11 +660,6 @@ static __global__ void mul_mat_q(
     }
 }
 
-#if BASALT_CUDA_CC == 89
-// Ada port (WS-MOE): mul_mat_q_ada, the sm_89 form of mul_mat_q for NVFP4 (the same bits; see mmq_ada.cuh)
-#include "mmq_ada.cuh"
-#endif
-
 template <ggml_type type, int J, bool fallback>
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback)/2, 1)
 static __global__ void mul_mat_q_stream_k_fixup(
@@ -1009,6 +1004,10 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
 }
 
 #if BASALT_CUDA_CC == 89
+// Ada port (WS-MOE): mul_mat_q_ada, the sm_89 form of mul_mat_q for NVFP4 (the same bits; see mmq_ada.cuh).  Here, after
+// the code above, so the line numbers its error messages carry stay those of a Blackwell build.
+#include "mmq_ada.cuh"
+
 // Ada port (WS-MOE): the NVFP4 products on mul_mat_q_ada (mmq_ada.cuh), which gives mul_mat_q's bits.
 // mmq_ada_on(): BASALT_ADA_MMQ=0 in the environment, or mmq_ada_set(false), keeps every product on mul_mat_q (mmq_host.cu).
 bool mmq_ada_on();
