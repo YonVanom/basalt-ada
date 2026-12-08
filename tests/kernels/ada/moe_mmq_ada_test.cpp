@@ -413,7 +413,7 @@ void layer_case(const char* name, int T, double skew, bool adv_w, bool adv_x, Bl
                     in_place ? "in place" : "gathered");
         for (int mode = 1; mode < 3; ++mode) {
             const bool ok_gu = same("GU", gu[0], gu[mode]), ok_dm = same("down rows", dm[0], dm[mode]);
-            const bool ran = on_ada[mode] == products;   // every product on the sm_89 kernel
+            const bool ran = on_ada[mode] == products / 2;   // the gate/up products on the sm_89 kernel, down on mul_mat_q
             const bool ok = ok_gu && ok_dm && ran;
             std::printf(" | %s %llu/%llu new: %s", mode == 1 ? "routed rows" : "token rows", on_ada[mode], products,
                         !ran ? "NOT ALL ON THE NEW KERNEL" : ok ? "bitwise equal" : "DIFFERENT");
@@ -623,7 +623,7 @@ int main(int argc, char** argv) {
         std::vector<int> rows(16);
         for (int e = 0; e < 16; ++e) rows[(size_t) e] = e == 0 ? maxr : (int) (rng() % (unsigned) (maxr + 1));
         want(product_case(16, rows, 1024, 2048, ctx, s, rng), true);
-        want(product_case(16, rows, 2048, 512, ctx, s, rng), true);
+        want(product_case(16, rows, 2048, 512, ctx, s, rng), false);   // K = 512 stays on mul_mat_q
     }
     // fewer experts (a chunk's last group): mul_mat_q splits tiles between blocks (stream-k fixup) - the new kernel does
     // the same split
@@ -632,7 +632,6 @@ int main(int argc, char** argv) {
         for (int J = 8; J <= 136; J += 32) {
             for (int e = 0; e < n; ++e) rows[(size_t) e] = (int) (rng() % (unsigned) J) + (e == 0 ? J - (int) (rng() % 3) : 0);
             want(product_case(n, rows, 1024, 2048, ctx, s, rng), true);
-            want(product_case(n, rows, 2048, 512, ctx, s, rng), true);
         }
     }
     for (int n : {1, 5, 16}) {
