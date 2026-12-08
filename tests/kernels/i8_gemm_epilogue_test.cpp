@@ -10,6 +10,7 @@
 // sweep over 12288 rows on the 128 x 256 tiles, per epilogue; a fit of the time a tile against its K stages splits it
 // into a cost a stage and a fixed cost a tile. BASALT_I8_RASTER applies as in the engine.
 #include "basalt/prefill/i8_gemm.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 #include <cuda_runtime.h>
 
@@ -323,6 +324,146 @@ int cpu_parity_all() {
     return bad;
 }
 
+#if BASALT_ADA
+// Ada port (WS-I8): the token counts an sm_89 card runs, the GEMV's T 1..8 and the Ada GEMM's 9..4096 with odd tails,
+// at a Qwen4-35B-A3B read's int8 shapes (a shape a count, in turn; every other count with the split-K workspace),
+// against the CPU reference of the arithmetic: Store's bits, StoreBF16's rounding of them, Add's FP32 sum onto a random
+// base, every row of every token up to 48 tokens and of sampled tokens past that, and the stride's padding untouched.
+int ada_case(int64_t T, int64_t K, const std::vector<int64_t>& rows, void* ws, size_t ws_bytes, std::mt19937& rng) {
+    std::vector<int64_t> toks;
+    if (T <= 48) {
+        for (int64_t t = 0; t < T; ++t) toks.push_back(t);
+    } else {
+        for (const int64_t t : {(int64_t) 0, (int64_t) 1, (int64_t) 31, (int64_t) 32, (int64_t) 63, (int64_t) 64,
+                                (int64_t) 127, (int64_t) 128, T / 2, T / 2 + 1})
+            if (t < T) toks.push_back(t);
+        for (int64_t t = std::max<int64_t>(0, T - 128); t < T; t += 7) toks.push_back(t);
+        toks.push_back(T - 1);
+        for (int i = 0; i < 8; ++i) toks.push_back((int64_t) (rng() % (uint32_t) T));
+    }
+    std::vector<int8_t> a((size_t) (T * K));
+    random_codes(a, rng);
+    std::vector<float> as((size_t) T);
+    for (auto& v : as) v = std::ldexp(1.0f + (float) (rng() % 1024) / 1024.0f, -8 - (int) (rng() % 4));
+    Pool pool;
+    void* act = pool.get(i8::plane_bytes(T, K));
+    CK(cudaMemcpy(act, a.data(), a.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(i8::plane_scales(act, T, K), as.data(), as.size() * 4, cudaMemcpyHostToDevice));
+    const int64_t pad = 2;
+    int64_t ld = pad;
+    for (int64_t r : rows) ld += r;
+    std::vector<std::vector<int8_t>> wc;
+    std::vector<std::vector<float>> wsc;
+    std::vector<void*> wp;
+    for (int64_t r : rows) {
+        wc.emplace_back((size_t) (r * K));
+        random_codes(wc.back(), rng);
+        wsc.emplace_back((size_t) r);
+        for (auto& v : wsc.back()) v = std::ldexp(1.0f + (float) (rng() % 1024) / 1024.0f, -9 - (int) (rng() % 4));
+        void* x = pool.get(i8::plane_bytes(r, K));
+        CK(cudaMemcpy(x, wc.back().data(), wc.back().size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(i8::plane_scales(x, r, K), wsc.back().data(), (size_t) r * 4, cudaMemcpyHostToDevice));
+        wp.push_back(x);
+    }
+    std::vector<float> ref(toks.size() * (size_t) ld);
+    for (size_t ti = 0; ti < toks.size(); ++ti) {
+        const int8_t* at = a.data() + toks[ti] * K;
+        int64_t col = 0;
+        for (size_t si = 0; si < rows.size(); ++si)
+            for (int64_t r = 0; r < rows[si]; ++r, ++col) {
+                const int8_t* wr = wc[si].data() + r * K;
+                int32_t sum = 0;
+                for (int64_t k = 0; k < K; ++k) sum += (int32_t) at[k] * (int32_t) wr[k];
+                float v = (float) sum;
+                v = v * as[(size_t) toks[ti]];
+                v = v * wsc[si][(size_t) r];
+                ref[ti * (size_t) ld + (size_t) col] = v;
+            }
+    }
+    std::vector<float> base((size_t) (T * ld));
+    for (auto& v : base) v = std::ldexp((float) (rng() % 2001) - 1000.0f, -10);
+    int bad = 0;
+    std::string route;
+    for (const i8::Epilogue epi : {i8::Epilogue::Store, i8::Epilogue::StoreBF16, i8::Epilogue::Add}) {
+        const bool bf = epi == i8::Epilogue::StoreBF16, add = epi == i8::Epilogue::Add;
+        const size_t esz = bf ? 2 : 4, bytes = (size_t) T * (size_t) ld * esz;
+        char* out = static_cast<char*>(pool.get(bytes));
+        if (add) CK(cudaMemcpy(out, base.data(), bytes, cudaMemcpyHostToDevice));
+        else CK(cudaMemset(out, 0xff, bytes));
+        std::vector<i8::Segment> sg;
+        int64_t off = 0;
+        for (size_t si = 0; si < rows.size(); ++si) {
+            sg.push_back({wp[si], rows[si], out + off * (int64_t) esz, ld});
+            off += rows[si];
+        }
+        const i8::Route rt = i8::route(sg.data(), (int) sg.size(), K, T, epi, ws ? ws_bytes : 0);
+        if (route.empty()) route = route_name(rt) + " " + std::to_string(rt.bt) + "x" + std::to_string(rt.br) + ", " +
+                                   std::to_string(rt.splits) + " splits, " + std::to_string(rt.sk_ctas) + " stream-K CTAs";
+        i8::gemm_segmented(sg.data(), (int) sg.size(), K, act, T, epi, nullptr, ws, ws_bytes);
+        CK(cudaDeviceSynchronize());
+        int64_t differ = 0;
+        std::vector<uint8_t> row((size_t) ld * esz);
+        for (size_t ti = 0; ti < toks.size(); ++ti) {
+            CK(cudaMemcpy(row.data(), out + toks[ti] * ld * (int64_t) esz, row.size(), cudaMemcpyDeviceToHost));
+            for (int64_t c = 0; c < ld; ++c) {
+                const size_t bi = (size_t) (toks[ti] * ld + c);
+                if (c >= ld - pad) {   // the stride's padding stays as it was
+                    if (add) {
+                        float got;
+                        std::memcpy(&got, row.data() + c * 4, 4);
+                        differ += std::memcmp(&got, &base[bi], 4) != 0;
+                    } else {
+                        for (size_t b = 0; b < esz; ++b) differ += row[(size_t) c * esz + b] != 0xff;
+                    }
+                    continue;
+                }
+                const float v = ref[ti * (size_t) ld + (size_t) c];
+                if (bf) {
+                    uint16_t got;
+                    std::memcpy(&got, row.data() + c * 2, 2);
+                    differ += got != bf16_rne(v);
+                } else {
+                    float got;
+                    std::memcpy(&got, row.data() + c * 4, 4);
+                    const float want = add ? base[bi] + v : v;
+                    differ += std::memcmp(&got, &want, 4) != 0;
+                }
+            }
+        }
+        bad += differ != 0;
+        if (differ != 0)
+            std::printf("FAIL   ada sweep: T %lld K %lld, %s: %lld values differ from the CPU reference\n", (long long) T,
+                        (long long) K, bf ? "BF16" : add ? "Add" : "FP32", (long long) differ);
+    }
+    std::string segs;
+    for (int64_t r : rows) segs += (segs.empty() ? "" : "+") + std::to_string(r);
+    std::printf("%s   ada sweep: T %lld, K %lld, rows %s, %s: %s; Store, StoreBF16, Add on %zu tokens x %lld rows vs CPU\n",
+                bad ? "FAIL" : "ok", (long long) T, (long long) K, segs.c_str(), ws ? "workspace" : "no workspace",
+                route.c_str(), toks.size(), (long long) ld);
+    return bad;
+}
+
+int ada_sweep() {
+    std::mt19937 rng(89);
+    void* ws = nullptr;
+    const size_t ws_bytes = 64ull << 20;
+    CK(cudaMalloc(&ws, ws_bytes));
+    const std::vector<Shape> shapes = read_shapes();
+    const int64_t ts[] = {1,   2,   3,   4,   5,   6,    7,    8,    9,    10,   11,   12,   13,   15,   16,   17,   23,
+                          24,  31,  32,  33,  47,  63,   64,   65,   100,  127,  128,  129,  191,  255,  256,  257,  383,
+                          511, 513, 767, 1000, 1023, 1025, 1537, 2047, 2049, 3001, 3071, 4095, 4096};
+    int bad = 0, i = 0;
+    for (const int64_t T : ts) {
+        const Shape& sh = shapes[(size_t) i % shapes.size()];
+        const bool use_ws = (i & 1) != 0;
+        bad += ada_case(T, sh.K, sh.rows, use_ws ? ws : nullptr, use_ws ? ws_bytes : 0, rng);
+        ++i;
+    }
+    CK(cudaFree(ws));
+    return bad;
+}
+#endif  // BASALT_ADA
+
 int per_cta(const std::vector<int64_t>& rows) {
     int sms = 0;
     CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
@@ -495,6 +636,9 @@ int main(int argc, char** argv) {
         CK(cudaFree(w)); CK(cudaFree(w2)); CK(cudaFree(wf)); CK(cudaFree(ws));
     }
     bad += cpu_parity_all();
+#if BASALT_ADA
+    bad += ada_sweep();
+#endif
     if (stress == 0) std::printf("skip: the copy-traffic repeat (--stress 0)\n");
     if (stress > 0) {
         cudaStream_t s1 = nullptr, s2 = nullptr;
