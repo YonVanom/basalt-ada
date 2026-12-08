@@ -32,7 +32,10 @@ void Prefill::Run::Chunk::Experts::Group::prepare_products() {
         // the layer's activations as q8_1 rows in expert order, straight from `mixed`
 #if BASALT_ADA
         if (!fp4_l && gu_token_rows(mmq_gt, mmq_ut, FF, N, m.Xq)) {   // one row a token (see gu_token_rows)
-            mmq::quantize(m.mixed32(T, m.cs), nullptr, m.Xq, mmq_gt, N, N, T, m.cs);
+            // the int8 hc path left only the FP16 image of the rows: quantize that (the same bytes) unless the FP32
+            // rows are there anyway
+            if (m.mixed32_ok || !mmq::quantize_f16(m.mixed_h, m.Xq, mmq_gt, N, N, T, m.cs))
+                mmq::quantize(m.mixed32(T, m.cs), nullptr, m.Xq, mmq_gt, N, N, T, m.cs);
         } else
 #endif
         if (!fp4_l) mmq::quantize(m.mixed32(T, m.cs), m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs);

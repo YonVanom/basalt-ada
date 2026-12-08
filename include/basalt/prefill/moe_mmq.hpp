@@ -165,6 +165,10 @@ void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interlea
             const float* tail = nullptr, const int32_t* bounds = nullptr, int n = 0, const SwigluForm& form = {});
 
 #if BASALT_CUDA_CC == 89
+/// Ada port (WS-MOE): `quantize` (no row map) of FP16 rows `x16`: the bytes quantize() writes for the rows widened to
+/// FP32, without the FP32 rows.  false (nothing launched) unless the sm_89 kernels are on and `ggml_type` takes one scale
+/// per 32 values, cols and ld are multiples of 4 and x16 is 8-byte aligned.
+bool quantize_f16(const void* x16, void* xq, int ggml_type, int64_t cols, int64_t ld, int64_t rows, void* stream);
 /// Ada port (WS-MOE): swiglu() of `gu` (rows, n_ff, interleaved, tail, bounds, n as there; no softcaps, packed tails)
 /// straight to q8_1 for weights of `d_type`: the bytes quantize(h, nullptr, xq, d_type, n_ff, n_ff, rows, stream) writes
 /// for the h swiglu() would write, without writing h.  false (nothing launched) unless the sm_89 kernels are on

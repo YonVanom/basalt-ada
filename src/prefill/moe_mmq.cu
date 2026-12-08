@@ -215,6 +215,46 @@ __global__ void swiglu_quantize_d4_kernel(const float* __restrict__ gu, void* __
     ((char4*) y[ib].qs)[iqs / 4] = q;
     if (iqs % 32 == 0) y[ib].d4[iqs / 32] = d;
 }
+
+// Ada port (WS-MOE): quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4> of FP16 rows (no row map): each thread widens its 4
+// values exactly (__half2float, as the FP16 -> FP32 widening kernels do) and quantizes them with quantize_mmq_q8_1's
+// expressions - the bytes quantize() writes for the widened rows, without the FP32 rows.
+__global__ void quantize_f16_d4_kernel(const __half* __restrict__ x, void* __restrict__ vy, const int64_t ne00,
+                                       const int64_t s01, const int64_t ne0) {
+    const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
+    if (i0 >= ne0) return;
+    const int64_t base_idx = (int64_t) blockIdx.x * s01;
+    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (i0 < ne00) {
+        const uint2 u = *(const uint2*) (x + base_idx + i0);
+        const float2 a = __half22float2(*(const __half2*) &u.x), b = __half22float2(*(const __half2*) &u.y);
+        v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
+    }
+    const int64_t k_block = i0 / QK8_1_MMQ;
+    const int64_t iqs     = i0 % QK8_1_MMQ;
+    float amax = fabsf(v[0]);
+    amax = fmaxf(amax, fabsf(v[1]));
+    amax = fmaxf(amax, fabsf(v[2]));
+    amax = fmaxf(amax, fabsf(v[3]));
+#pragma unroll
+    for (int offset = 32/8; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+    }
+    float d = 0.0f;
+    char4 q = make_char4(0, 0, 0, 0);
+    if (amax > 0.0f) {
+        const float d_inv = 127.0f / amax;
+        d = 1.0f / d_inv;
+        q.x = ada_q8_clamp(v[0] * d_inv);
+        q.y = ada_q8_clamp(v[1] * d_inv);
+        q.z = ada_q8_clamp(v[2] * d_inv);
+        q.w = ada_q8_clamp(v[3] * d_inv);
+    }
+    block_q8_1_mmq* y = (block_q8_1_mmq*) vy;
+    const int64_t ib = k_block * gridDim.x + blockIdx.x;
+    ((char4*) y[ib].qs)[iqs / 4] = q;
+    if (iqs % 32 == 0) y[ib].d4[iqs / 32] = d;
+}
 #endif
 
 // f(std::integral_constant<ggml_type, t>) for a type `supported` names.
@@ -484,6 +524,18 @@ void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interlea
 }
 
 #if BASALT_CUDA_CC == 89
+bool quantize_f16(const void* x16, void* xq, int t, int64_t cols, int64_t ld, int64_t rows, void* stream) {
+    if (!mmq_ada_on() || mmq_get_q8_1_ds_layout((ggml_type) t) != MMQ_Q8_1_DS_LAYOUT_D4 || cols % 4 != 0 || ld % 4 != 0 ||
+        (uintptr_t) x16 % 8 != 0) {
+        return false;
+    }
+    if (rows <= 0) return true;
+    const int64_t ne0 = pad512(cols);
+    const dim3 grid((unsigned) rows, (unsigned) ((ne0 + 4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ)), 1);
+    quantize_f16_d4_kernel<<<grid, CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 0, (cudaStream_t) stream>>>((const __half*) x16, xq, cols, ld, ne0);
+    ck(cudaGetLastError(), "quantize_f16");
+    return true;
+}
 bool swiglu_quantize(const float* gu, void* xq, int d_type, int64_t rows, int64_t n_ff, bool interleaved, void* stream,
                      const float* tail, const int32_t* bounds, int n) {
     if (!mmq_ada_on() || mmq_get_q8_1_ds_layout((ggml_type) d_type) != MMQ_Q8_1_DS_LAYOUT_D4 || n_ff % 4 != 0) return false;

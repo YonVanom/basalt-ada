@@ -14,6 +14,7 @@
 #include "basalt/ggml/ggml.h"
 #include "basalt/prefill/moe_mmq.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <chrono>
@@ -48,12 +49,19 @@ void ck(cudaError_t e, const char* w) {
         std::exit(2);
     }
 }
+// a host-to-device copy the tests' (non-blocking) stream can read at once: a copy from pageable memory may return
+// before its DMA lands, and that stream does not wait for the legacy stream
+void up(void* dst, const void* src, size_t n, cudaMemcpyKind kind, const char* w) {
+    ck(cudaMemcpy(dst, src, n, kind), w);
+    ck(cudaDeviceSynchronize(), w);
+}
 struct Dev {
     void* p = nullptr;
     size_t n = 0;
     explicit Dev(size_t bytes) : n(std::max<size_t>(bytes, 256)) {
         ck(cudaMalloc(&p, n), "malloc");
         ck(cudaMemset(p, 0, n), "memset");
+        ck(cudaDeviceSynchronize(), "memset");   // the tests' stream does not wait for the legacy stream
     }
     ~Dev() { cudaFree(p); }
     template <class T> T* as() const { return (T*) p; }
@@ -146,7 +154,7 @@ void make_blobs(Blobs& b, bool adversarial, std::mt19937& rng) {
     }
     delete b.dev;
     b.dev = new Dev(b.host.size());
-    ck(cudaMemcpy(b.dev->p, b.host.data(), b.host.size(), cudaMemcpyHostToDevice), "blobs");
+    up(b.dev->p, b.host.data(), b.host.size(), cudaMemcpyHostToDevice, "blobs");
     b.blob.resize(E);
     for (int e = 0; e < E; ++e) b.blob[(size_t) e] = b.dev->as<uint8_t>() + (size_t) e * STRIDE;
 }
@@ -187,23 +195,34 @@ struct Layer {
     // token table (Product::y_rows), SwiGLU straight to q8_1 (mmq::swiglu_quantize); otherwise the activations
     // quantized once a routed row, SwiGLU to H, H quantized
     bool token_rows = false;
-    Dev xd, srcd, ident, bh, xq, gu, h, hq, dm, ptrs, sc, ggu, gd;
+    Dev xd, srcd, ident, bh, xq, gu, h, hq, dm, ptrs, sc, ggu, gd, xh;
     Layer(const Route& r, const Blobs& b, mmq::Context& c, cudaStream_t st, const std::vector<float>& x)
         : R(r), B(b), ctx(c), s(st), rows((int64_t) r.T * K),
           gub(mmq::matrix_bytes(GGML_TYPE_NVFP4, 2 * FF, N)), db(mmq::matrix_bytes(GGML_TYPE_NVFP4, N, FF)),
           xd(x.size() * 4), srcd((size_t) rows * 4), ident((size_t) rows * 4), bh(r.bh.size() * 4),
           xq(mmq::q8_bytes(rows, N)), gu((size_t) rows * 2 * FF * 4), h((size_t) rows * FF * 4), hq(mmq::q8_bytes(rows, FF)),
           dm((size_t) rows * N * 4), ptrs(3 * mmq::kGatherGroupMax * 8), sc(GROUP * 16), ggu(GROUP * gub + 4096),
-          gd(GROUP * db + 4096) {
-        ck(cudaMemcpy(xd.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
-        ck(cudaMemcpy(srcd.p, R.src.data(), R.src.size() * 4, cudaMemcpyHostToDevice), "src");
-        ck(cudaMemcpy(bh.p, R.bh.data(), R.bh.size() * 4, cudaMemcpyHostToDevice), "bh");
+          gd(GROUP * db + 4096), xh(x.size() * 2) {
+        // the activations as the int8 hc path leaves them: FP16 rows, the FP32 rows their exact widening
+        std::vector<__half> h16(x.size());
+        std::vector<float> x32(x.size());
+        for (size_t i = 0; i < x.size(); ++i) {
+            h16[i] = __float2half(x[i]);
+            x32[i] = __half2float(h16[i]);
+        }
+        up(xh.p, h16.data(), h16.size() * 2, cudaMemcpyHostToDevice, "x16");
+        up(xd.p, x32.data(), x32.size() * 4, cudaMemcpyHostToDevice, "x");
+        up(srcd.p, R.src.data(), R.src.size() * 4, cudaMemcpyHostToDevice, "src");
+        up(bh.p, R.bh.data(), R.bh.size() * 4, cudaMemcpyHostToDevice, "bh");
         mmq::iota(ident.as<int32_t>(), rows, s);
     }
     void run(bool in_place) {
         const size_t n = R.order.size();
         if (!products_only) {
-            if (token_rows) mmq::quantize(xd.as<float>(), nullptr, xq.p, GGML_TYPE_NVFP4, N, N, R.T, s);
+            if (token_rows) {   // from the FP16 rows (expert_mmq.cpp after the int8 hc path)
+                if (!mmq::quantize_f16(xh.p, xq.p, GGML_TYPE_NVFP4, N, N, R.T, s))
+                    mmq::quantize(xd.as<float>(), nullptr, xq.p, GGML_TYPE_NVFP4, N, N, R.T, s);
+            }
             else mmq::quantize(xd.as<float>(), srcd.as<int32_t>(), xq.p, GGML_TYPE_NVFP4, N, N, rows, s);
         }
         mmq::GatherGroup gg;
@@ -274,6 +293,45 @@ size_t count_diff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) 
     return d;
 }
 
+// mmq::quantize_f16 against mmq::quantize of the widened rows: every FP16 value class (zero, subnormal, normal, the
+// largest, inf, NaN), rows of `cols` values `ld` apart; every byte of the q8_1 rows
+void quantize_f16_case(int64_t rows, int64_t cols, int64_t ld, bool adversarial, cudaStream_t s, std::mt19937& rng) {
+    std::vector<__half> h16((size_t) rows * ld);
+    std::normal_distribution<float> nd(0.0f, 2.0f);
+    for (size_t i = 0; i < h16.size(); ++i) {
+        float v = nd(rng);
+        if (adversarial) {
+            const uint32_t c = rng() % 40;
+            if (c == 0) v = 0.0f;
+            else if (c == 1) v = -0.0f;
+            else if (c == 2) v = 65504.0f;
+            else if (c == 3) v = 3e-6f;                       // subnormal in FP16
+            else if (c == 4) v *= 1e4f;
+            else if (c == 5 && rng() % 16 == 0) v = INFINITY;
+            else if (c == 6 && rng() % 16 == 0) v = NAN;
+        }
+        h16[i] = __float2half(v);
+    }
+    if (adversarial)
+        for (int64_t r = 0; r < rows; r += 5)
+            for (int64_t c = 0; c < cols; ++c) h16[(size_t) (r * ld + c)] = __float2half(0.0f);
+    std::vector<float> x32(h16.size());
+    for (size_t i = 0; i < h16.size(); ++i) x32[i] = __half2float(h16[i]);
+    Dev hd(h16.size() * 2), fd(x32.size() * 4), q0(mmq::q8_bytes(rows, cols)), q1(mmq::q8_bytes(rows, cols));
+    up(hd.p, h16.data(), h16.size() * 2, cudaMemcpyHostToDevice, "x16");
+    up(fd.p, x32.data(), x32.size() * 4, cudaMemcpyHostToDevice, "x32");
+    ck(cudaMemsetAsync(q0.p, 0x5A, q0.n, s), "poison");
+    ck(cudaMemsetAsync(q1.p, 0x5A, q1.n, s), "poison");
+    mmq::quantize(fd.as<float>(), nullptr, q0.p, GGML_TYPE_NVFP4, cols, ld, rows, s);
+    mmq::ada_kernels(true);
+    const bool ran = mmq::quantize_f16(hd.p, q1.p, GGML_TYPE_NVFP4, cols, ld, rows, s);
+    ck(cudaStreamSynchronize(s), "quantize_f16");
+    const bool ok = ran && same("q8_1 rows", q0.host(), q1.host());
+    std::printf("  quantize_f16 rows=%5lld cols=%4lld ld=%4lld%s: %s\n", (long long) rows, (long long) cols, (long long) ld,
+                adversarial ? ", adversarial" : "", !ran ? "NOT RUN" : ok ? "bitwise equal" : "DIFFERENT");
+    if (!ok) ++g_fail;
+}
+
 // mmq::swiglu_quantize against mmq::swiglu + mmq::quantize: `rows` GU rows (gate then up, or interleaved), per-expert
 // tails over `n` experts or none, values normal, huge, tiny, zero, inf and NaN; every byte of the q8_1 rows
 void swiglu_case(int64_t rows, int64_t n_ff, bool interleaved, int n, bool adversarial, cudaStream_t s, std::mt19937& rng) {
@@ -301,9 +359,9 @@ void swiglu_case(int64_t rows, int64_t n_ff, bool interleaved, int n, bool adver
     for (float& t : tails) t = ud(rng);
     Dev gd(g.size() * 4), hd((size_t) rows * n_ff * 4), bd(bounds.size() * 4), td(tails.size() * 4);
     Dev q0(mmq::q8_bytes(rows, n_ff)), q1(mmq::q8_bytes(rows, n_ff));
-    ck(cudaMemcpy(gd.p, g.data(), g.size() * 4, cudaMemcpyHostToDevice), "gu");
-    ck(cudaMemcpy(bd.p, bounds.data(), bounds.size() * 4, cudaMemcpyHostToDevice), "bounds");
-    ck(cudaMemcpy(td.p, tails.data(), tails.size() * 4, cudaMemcpyHostToDevice), "tails");
+    up(gd.p, g.data(), g.size() * 4, cudaMemcpyHostToDevice, "gu");
+    up(bd.p, bounds.data(), bounds.size() * 4, cudaMemcpyHostToDevice, "bounds");
+    up(td.p, tails.data(), tails.size() * 4, cudaMemcpyHostToDevice, "tails");
     const float* tail = n > 0 ? td.as<float>() : nullptr;
     ck(cudaMemsetAsync(q0.p, 0x5A, q0.n, s), "poison");
     ck(cudaMemsetAsync(q1.p, 0x5A, q1.n, s), "poison");
@@ -386,9 +444,9 @@ bool product_case(int n, const std::vector<int>& rows, int w_rows, int w_cols, m
     for (float& v : x) v = nd(rng);
     Dev wd(w.size()), xd(x.size() * 4), xq(mmq::q8_bytes(total, w_cols)), bd(bounds.size() * 4), ident((size_t) total * 4),
         dst((size_t) total * w_rows * 4);
-    ck(cudaMemcpy(wd.p, w.data(), w.size(), cudaMemcpyHostToDevice), "w");
-    ck(cudaMemcpy(xd.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
-    ck(cudaMemcpy(bd.p, bounds.data(), bounds.size() * 4, cudaMemcpyHostToDevice), "bounds");
+    up(wd.p, w.data(), w.size(), cudaMemcpyHostToDevice, "w");
+    up(xd.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice, "x");
+    up(bd.p, bounds.data(), bounds.size() * 4, cudaMemcpyHostToDevice, "bounds");
     mmq::iota(ident.as<int32_t>(), total, s);
     mmq::quantize(xd.as<float>(), nullptr, xq.p, GGML_TYPE_NVFP4, w_cols, w_cols, total, s);
     std::vector<uint8_t> out[2];
@@ -543,6 +601,11 @@ int main(int argc, char** argv) {
     layer_case("adversarial w", 1000, 0.0, true, false, B, ctx, s, rng);
     layer_case("adversarial w, x", 3000, 0.8, true, true, B, ctx, s, rng);
     layer_case("adversarial w, x", 8192, 0.2, true, true, B, ctx, s, rng);
+    std::printf("quantize_f16 cases\n");
+    quantize_f16_case(1, 2048, 2048, false, s, rng);
+    quantize_f16_case(3001, 2048, 2048, false, s, rng);
+    quantize_f16_case(3001, 2048, 2048, true, s, rng);
+    quantize_f16_case(77, 2000, 2004, true, s, rng);   // a row shorter than its padding, rows apart
     std::printf("swiglu cases\n");
     swiglu_case(1, 512, false, 1, false, s, rng);
     swiglu_case(777, 512, false, 16, false, s, rng);
