@@ -2969,3 +2969,10 @@ if(BUILD_TESTING)
     basalt_cpu_test(NAME direct_file_async_test COMMAND direct_file_async_test)
   endif()
 endif()
+
+# ---- Ada (sm_89) port: each workstream's tests and Ada-only rules (docs/ada-port/WORKSTREAMS.md) ----
+if(BASALT_CUDA_CC STREQUAL "89")
+  foreach(_ada_ws fp8 i8 gdn fp4)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ada/${_ada_ws}.cmake)
+  endforeach()
+endif()

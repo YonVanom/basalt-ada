@@ -86,6 +86,10 @@ CC=$E/bin/x86_64-conda-linux-gnu-gcc CXX=$E/bin/x86_64-conda-linux-gnu-g++ cmake
 cmake --build build-ws -j 3 --target <your targets>
 ```
 
+- Also pass `-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache`
+  and export `CCACHE_BASEDIR=/home/yon CCACHE_NOHASHDIR=true`: a shared cache already holds every unchanged object of
+  this branch, so a fresh worktree builds in minutes. Run a test with `ctest --test-dir build-ws -R <name> --output-on-failure`.
+
 - `-j 3` at most: up to five builds share 12 CPU threads.
 - The GPU is shared: run only short tests (under a minute each). Do not run the full engine, servers or long benchmarks.
   Do not start or stop systemd services, and do not touch other directories (`~/strata`, `~/llama.cpp*`, `~/.config`).
