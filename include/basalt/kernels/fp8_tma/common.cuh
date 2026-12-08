@@ -115,25 +115,70 @@ __device__ __forceinline__ void mma_bf16(float& c0, float& c1, float& c2, float&
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+#if BASALT_ADA_DEVICE
+// Ada (sm_89) has no block-scaled MMA; with unit scales the Blackwell form is the plain E4M3 product of a 32-wide k block
+// in FP32. sm_89's own mma.sync m16n8k32 e4m3 does not give that: measured on the 4090, it drops every product more than
+// 2^13 below the largest one of the block (and every product more than 2^13 below a chained accumulator), while the
+// f16 form keeps them. So the E4M3 codes become f16 (exact: E4M3 is a subset of f16) and the block is two
+// mma.sync m16n8k16 f16 products from a zero accumulator, its FP32 partial then added to the caller's sums
+// (CONTRACT.md section 4). The fragments are the e4m3 ones: a thread's A and B bytes k 4q..4q+3 (and 16 + 4q..) become
+// the f16 MMA's k 2q, 2q + 1, 8 + 2q, 8 + 2q + 1 of the first (second) half, the same permutation of k for A and B, so
+// the two MMAs take exactly the block's 32 products.
+
+/// two E4M3 codes (the low byte the lower half) as f16x2, exactly
+__device__ __forceinline__ unsigned ada_e4m3x2_f16x2(unsigned packed) {
+    unsigned h;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"(static_cast<unsigned short>(packed)));
+    return h;
+}
+/// an m16n8k32 e4m3 A fragment (a0..a3) as the two f16 halves' A fragments (h[0..3] the first, h[4..7] the second)
+__device__ __forceinline__ void ada_e4m3_a_f16(const unsigned (&a)[4], unsigned (&h)[8]) {
+    h[0] = ada_e4m3x2_f16x2(a[0]);
+    h[1] = ada_e4m3x2_f16x2(a[1]);
+    h[2] = ada_e4m3x2_f16x2(a[0] >> 16);
+    h[3] = ada_e4m3x2_f16x2(a[1] >> 16);
+    h[4] = ada_e4m3x2_f16x2(a[2]);
+    h[5] = ada_e4m3x2_f16x2(a[3]);
+    h[6] = ada_e4m3x2_f16x2(a[2] >> 16);
+    h[7] = ada_e4m3x2_f16x2(a[3] >> 16);
+}
+/// an m16n8k32 e4m3 B fragment (b0, b1) as the two f16 halves' B fragments (h[0..1] the first, h[2..3] the second)
+__device__ __forceinline__ void ada_e4m3_b_f16(unsigned b0, unsigned b1, unsigned (&h)[4]) {
+    h[0] = ada_e4m3x2_f16x2(b0);
+    h[1] = ada_e4m3x2_f16x2(b0 >> 16);
+    h[2] = ada_e4m3x2_f16x2(b1);
+    h[3] = ada_e4m3x2_f16x2(b1 >> 16);
+}
+/// c += the k block's E4M3 product, from its f16 fragments: the two halves from zero, then the FP32 partial
+__device__ __forceinline__ void ada_mma_k32_f16(float& c0, float& c1, float& c2, float& c3, const unsigned (&a)[8],
+                                                const unsigned (&b)[4]) {
+    float d0, d1, d2, d3;
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                 : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "f"(0.0F));
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                 : "r"(a[4]), "r"(a[5]), "r"(a[6]), "r"(a[7]), "r"(b[2]), "r"(b[3]));
+    c0 += d0;
+    c1 += d1;
+    c2 += d2;
+    c3 += d3;
+}
+#endif
+
 // On RTX 5090, block-scaled FP8 avoids the plain form's half-rate FP32 accumulation.
 // UE8M0 0x7f is exactly 1: preserve the raw E4M3 dot product and keep the callers'
 // existing row scales in FP32 after the MMA. No operand repacking is needed.
 __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1,
                                              unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
 #if BASALT_ADA_DEVICE
-    // Ada (sm_89) has no block-scaled MMA. The unit scales make the Blackwell form the plain E4M3 product, so this is
-    // mma.sync m16n8k32 e4m3 (the same operand fragments) on a zero accumulator, and this 32-wide k block's FP32
-    // partial is then added to the caller's FP32 sums: every k block's partial is accumulated in FP32 (CONTRACT.md
-    // section 4) whatever precision sm_89 would keep in a chained accumulator.
-    float d0, d1, d2, d3;
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
-                 : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(0.0F));
-    c0 += d0;
-    c1 += d1;
-    c2 += d2;
-    c3 += d3;
+    // the k block on f16 fragments (ada_mma_k32_f16 above)
+    unsigned ah[8], bh[4];
+    ada_e4m3_a_f16({a0, a1, a2, a3}, ah);
+    ada_e4m3_b_f16(b0, b1, bh);
+    ada_mma_k32_f16(c0, c1, c2, c3, ah, bh);
 #else
     constexpr unsigned kUnitScale8 = 0x7Fu;
     constexpr unsigned short kScaleBlockId = 0;
