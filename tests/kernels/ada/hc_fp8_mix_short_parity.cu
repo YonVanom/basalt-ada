@@ -55,7 +55,6 @@ int main() {
 }
 #else
 
-namespace basalt::kernels::hc_fp8_mix_internal { void dbg_dump(); }
 namespace basalt::kernels::hcs_test {
 
 namespace hi = hc_fp8_mix_internal;
@@ -375,7 +374,6 @@ void bench(const Dev& d, const std::vector<DevWeights>& sets, int reps, int pair
                 std::printf("  %2d  %-5s  %-7s  %5.2f  %5.2f  %+7.2f  %5.3f  %d..%d\n", T, mode_name(mode), cold ? "cold" : "hot",
                             o, n, n - o, n / o, umin, umax);
                 for (auto& x : g) CK(cudaGraphExecDestroy(x.exec));
-                hi::dbg_dump();
             }
 }
 
