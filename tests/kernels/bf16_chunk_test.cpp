@@ -4,6 +4,7 @@
 // product_add_bf16, gdn_gating_proj, attn_qk_prepare_bf16, attn_gate_e4m3 and attn_gate_bf16.  A BF16 output's row amax
 // is the largest |value| as stored.  gdn_recurrence_bf16 (E4M3 and BF16 out) rounds its conv output to BF16, so it is
 // checked close to the FP32 path, its history bitwise.
+#include "basalt/core/cuda_cc.hpp"   // BASALT_ADA: no FP8 / FP4 prompt products, no clustered gating projection on sm_89
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
@@ -159,6 +160,10 @@ int main() {
         const auto xn1h = host(xn1, (size_t) T * H * 4), xn2h = host(xn2, (size_t) T * H * 2);
         ok &= report("fp8 rms_norm_quantize BF16 normed rows",
                      all_finite_f32(xn1h) && all_finite_bf16(xn2h) && round_rows(xn1h) == xn2h);
+#if BASALT_ADA
+        // fp8::gemm (TMA + block-scaled FP8 MMA) has no sm_89 body and refuses an Ada build
+        std::printf("fp8 StoreBf16 / AddBf16: SKIPPED on sm_89 (the FP8 prompt product has no sm_89 kernel)\n");
+#else
         const int64_t R = 512;
         std::vector<uint8_t> w((size_t) R * H);
         for (auto& c : w) { c = (uint8_t) rng(); if ((c & 0x7f) == 0x7f) c = 0x31; }
@@ -180,6 +185,7 @@ int main() {
         fp8::gemm(dw, R, H, dsc, a1, T, r2, R, fp8::Epilogue::AddBf16, nullptr);
         const auto r1h = host(r1, (size_t) T * R * 4), r2h = host(r2, (size_t) T * R * 2);
         ok &= report("fp8 AddBf16", all_finite_f32(r1h) && all_finite_bf16(r2h) && round_rows(r1h) == r2h);
+#endif
     }
     {   // FP4: norm + quantize, then the down product's Add into a BF16 residual
         void *a1 = dev_n<uint8_t>(fd::act_bytes(T, H)), *a2 = dev_n<uint8_t>(fd::act_bytes(T, H));
@@ -194,6 +200,10 @@ int main() {
         const auto xn1h = host(xn1, (size_t) T * H * 4), xn2h = host(xn2, (size_t) T * H * 2);
         ok &= report("fp4 rms_norm_quantize BF16 normed rows",
                      all_finite_f32(xn1h) && all_finite_bf16(xn2h) && round_rows(xn1h) == xn2h);
+#if BASALT_ADA
+        // fp4_dense::product* (sm_120 FP4 tensor cores) refuses an Ada build
+        std::printf("fp4 product_add_bf16 / product_bf16: SKIPPED on sm_89 (the NVFP4 tensor-core product needs sm_120)\n");
+#else
         const int64_t R = 512;
         std::vector<uint8_t> w((size_t) R * H / 64 * 36);
         for (size_t i = 0; i < (size_t) R * H / 2; ++i) w[i] = (uint8_t) rng();
@@ -215,10 +225,15 @@ int main() {
         fd::product_bf16(dw, dsc, R, H, a1, g1, T, y2, R, nullptr);
         const auto y1h = host(y1, (size_t) T * R * 4), y2h = host(y2, (size_t) T * R * 2);
         ok &= report("fp4 product_bf16", all_finite_f32(y1h) && all_finite_bf16(y2h) && round_rows(y1h) == y2h);
+#endif
     }
     {   // GDN: the gating projection, the conv and the recurrence on BF16 rows
         const int64_t HV = 48, S = 128, C = 2 * 16 * S + HV * S, VD = HV * S;
         if (!k::gdn_prompt_supported((int) S, 16, (int) HV, 4)) return 77;
+#if BASALT_ADA
+        // gdn_gating_proj runs a thread-block cluster over K (sm_90+) and refuses an Ada build
+        std::printf("gdn_gating_proj of BF16 rows: SKIPPED on sm_89 (thread-block clusters)\n");
+#else
         std::vector<uint16_t> wab;
         std::vector<float> wabf;
         pair((size_t) 2 * HV * H, 0.02f, wab, wabf);
@@ -232,6 +247,7 @@ int main() {
         const auto ga1h = host(ga1, T * HV * 4), be1h = host(be1, T * HV * 4);
         ok &= report("gdn_gating_proj of BF16 rows",
                      all_finite_f32(ga1h) && all_finite_f32(be1h) && ga1h == host(ga2, T * HV * 4) && be1h == host(be2, T * HV * 4));
+#endif
         std::vector<uint16_t> qb;
         std::vector<float> qf;
         pair((size_t) T * C, 0.5f, qb, qf);

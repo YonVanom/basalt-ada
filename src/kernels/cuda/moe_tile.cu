@@ -4,6 +4,7 @@
 // (expert_tile.cuh), so one shape serves every window.
 #include "basalt/kernels/moe_ffn.hpp"
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -117,6 +118,12 @@ void check_shape(const Experts& e, const TilePlan& p, const char* what) {
 }  // namespace
 
 void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream) {
+#if BASALT_ADA
+    // xt::gate_up_tma / down_tma are TMA + mbarrier pipelines with no sm_89 body (they would trap); an Ada build keeps
+    // its routed experts off the tile path (no all-resident tile windows on sm_89)
+    basalt::log::error("basalt", "moe gate_up_tile: the tile expert kernels need TMA (sm_90+), not available on sm_89");
+    std::exit(1);
+#endif
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe gate_up_tile");
     const cudaStream_t s = (cudaStream_t) stream;
@@ -142,6 +149,10 @@ void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, 
 }  // namespace
 
 void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream) {
+#if BASALT_ADA
+    basalt::log::error("basalt", "moe down_tile: the tile expert kernels need TMA (sm_90+), not available on sm_89");
+    std::exit(1);
+#endif
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe down_tile");
     if (p.pairs < kWideDown) down_one<Down>(e, p, h, y, (cudaStream_t) stream);

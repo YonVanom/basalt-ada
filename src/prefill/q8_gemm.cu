@@ -553,7 +553,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
                     void* stream) {
     if (rows <= 0 || nseg < 1) return;
 #if BASALT_ADA
-    // the TMA kernels are sm_90+; only Inkling's prompt path calls this, and the Ada port builds qwen4exp only
+    // the TMA kernels are sm_90+; no model an Ada build serves calls this
     basalt::log::error("basalt", "prefill q8: the TMA GEMM is not available on sm_89");
     std::exit(1);
 #endif

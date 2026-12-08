@@ -17,6 +17,7 @@
 //
 // Random bytes are valid codes for every format here (every grid index is in range); only the fp16 block scales are
 // set, small enough that the SwiGLU outputs keep a finite fp16 q8_1 scale.
+#include "basalt/core/cuda_cc.hpp"   // BASALT_ADA: no 2304 x 1152 stream kernels on sm_89
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -805,8 +806,15 @@ int main(int argc, char** argv) {
     check(40, 40, 512, 256, s, rng);                                    // NVFP4: its own pair, with the scale tail
     check(21, 20, 2560, 640, s, rng);                                   // a model's shapes
     check(40, 40, 2560, 640, s, rng);
+#if BASALT_ADA
+    // 2304 x 1152 NVFP4 / MXFP8 take the persistent stream kernels (nvfp4_grouped_mma.cuh: TMA + block-scaled MMA, no
+    // sm_89 body); no expert the Ada engine runs has that shape
+    std::printf("NVFP4 / MXFP8 at 2304 x 1152 (own-order stream kernels): SKIPPED on sm_89 (block-scaled MMA, no sm_89 body)\n");
+    (void) &check_invariant;
+#else
     for (const int ty : {40, 46})   // NVFP4's (down) and MXFP8's own order at Inkling's shape
         for (const int t : {1, 3, 64}) check_invariant(ty, 2304, 1152, t, s, rng);
+#endif
     check(21, 23, 2560, 768, s, rng);
     check(18, 20, 2560, 640, s, rng);
     check(18, 20, 512, 256, s, rng, 12);                                // groups of more than 8 entries

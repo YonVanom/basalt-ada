@@ -428,7 +428,7 @@ void quantize_f16(const uint16_t* x, int64_t rows, int64_t cols, int64_t ld, voi
 void run(const Product& p, void* stream) {
     if (p.blocks <= 0 || p.n <= 0) return;
 #if BASALT_ADA
-    // the product is block-scaled FP8 MMA (sm_120) with no sm_89 body; only Gemma 4 / Inkling reach it
+    // the product is block-scaled FP8 MMA (sm_120) with no sm_89 body; no model an Ada build serves reaches it
     basalt::log::error("basalt", "prefill mxfp8: the MXFP8 expert product has no sm_89 (Ada) kernel in this build");
     std::exit(1);
 #endif

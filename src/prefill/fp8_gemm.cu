@@ -515,7 +515,7 @@ void tmap_out(TmaDesc* out, void* dst, int64_t rows, int64_t tokens, int64_t ld)
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi, void* stream) {
     if (rows <= 0 || nseg < 1) return;
 #if BASALT_ADA
-    // the product is TMA + block-scaled FP8 MMA (sm_90+/sm_120) with no sm_89 body; only Gemma 4 / Inkling reach it
+    // the product is TMA + block-scaled FP8 MMA (sm_90+/sm_120) with no sm_89 body; no model an Ada build serves reaches it
     basalt::log::error("basalt", "prefill fp8: the FP8 prompt product has no sm_89 (Ada) kernel in this build");
     std::exit(1);
 #endif
