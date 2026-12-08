@@ -1056,7 +1056,7 @@ void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, cons
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
 #if BASALT_ADA
-    // a cluster of GP_S blocks over K (sm_90+); only src/dense/forward.cpp calls it, and the Ada port builds qwen4exp only
+    // a cluster of GP_S blocks over K (sm_90+); only src/dense/forward.cpp calls it, and no model an Ada build serves does
     basalt::log::error("basalt", "gdn_gating_proj: thread-block clusters, not available on sm_89");
     std::exit(1);
 #endif
@@ -1073,7 +1073,7 @@ void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, c
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
 #if BASALT_ADA
-    // a cluster of GP_S blocks over K (sm_90+); only src/dense/forward.cpp calls it, and the Ada port builds qwen4exp only
+    // a cluster of GP_S blocks over K (sm_90+); only src/dense/forward.cpp calls it, and no model an Ada build serves does
     basalt::log::error("basalt", "gdn_gating_proj: thread-block clusters, not available on sm_89");
     std::exit(1);
 #endif
