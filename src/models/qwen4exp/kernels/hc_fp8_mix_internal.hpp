@@ -18,11 +18,19 @@ constexpr int kStreamColumns = 0;
 constexpr int kStreamColumns = 2;         // the widest window the dispatch sends to the stream route
 #endif
 constexpr int kStreamKernelColumns = 2;   // the widest window the stream route's kernels take
+#if BASALT_ADA
+// Ada (sm_89): the widest window the dispatch sends to the short read (WS-HCS: combine, down with the reduction, up
+// quantizing the rank vector; the encoded route's bits). BASALT_HC_READ=old sends every window to the encoded route.
+constexpr int kShortColumns = 512;
+#endif
 
 enum class Route {
     Stream,         // up to kStreamKernelColumns tokens
     Encoded,        // the dispatch's encoded route: down_small a programmatic dependent of the combine
     EncodedPlain,   // down_small a plain launch after the combine
+#if BASALT_ADA
+    Short,          // Ada: the short read (no finish_small_down kernel), any width
+#endif
 };
 
 /// The read with hc_fp8_mix_read's arguments on `route` (a.xq is not written); false when w_down or w_up has no copy.
