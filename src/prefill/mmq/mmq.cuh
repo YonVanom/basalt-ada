@@ -1163,7 +1163,7 @@ template <ggml_type type>
 void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
 #if BASALT_CUDA_CC == 89
     if constexpr (type == GGML_TYPE_NVFP4) {   // Ada port (WS-MOE)
-        // mul_mat_q_ada pays from 4 pipeline steps of 256 values on (qwen4exp's gate/up, K = 2048: 6-15% faster than
+        // mul_mat_q_ada pays from 4 pipeline steps of 256 values on (a 2048-wide gate/up product: 6-15% faster than
         // mul_mat_q); with 2 (the down product, K = 512) its prologue and the conversion step cost more than the overlap
         // saves (4-11% slower), so those stay on mul_mat_q.  Product::y_rows products take it at any K.
         if (mmq_ada_on() && args.ncols_x >= 4 * MMQ_ITER_K) {
