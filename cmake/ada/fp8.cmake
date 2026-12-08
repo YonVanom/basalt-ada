@@ -11,3 +11,10 @@ endforeach()
 if(TEST hc_fused_parity)
   set_tests_properties(hc_fused_parity PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+# hc8_parity at Qwen4-35B-A3B's widths (the registered hc8_parity runs Flash-Next's): the hc8 read on Ada's
+# cluster-free down kernel, and the prompt path's products on the copies
+if(TARGET hc8_parity)
+  basalt_gpu_test(NAME hc8_parity_a3b COMMAND hc8_parity --a3b)
+  set_tests_properties(hc8_parity_a3b PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  set_property(TEST hc8_parity_a3b APPEND PROPERTY LABELS ada)
+endif()
