@@ -18,6 +18,7 @@
 // load or a store of its own; the tile's token scales are copied into shared memory at the block's start for the same
 // reason.  FP32 outputs go straight from the accumulators.
 #include "basalt/prefill/fp8_gemm.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -135,6 +136,9 @@ __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^
 // BF16: the outputs are BF16 (Store rounds the product, Add widens the BF16 residual, adds in fp32 and rounds once)
 template <bool BF16>
 __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Args p) {
+#if BASALT_ADA_DEVICE
+    __trap();   // TMA, mbarriers and block-scaled MMA: gemm_segmented refuses on Ada before any launch
+#else
     extern __shared__ __align__(1024) unsigned char raw[];
     unsigned char* act = raw;
     unsigned char* wt = raw + ACT_BYTES;
@@ -335,6 +339,7 @@ __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Arg
                 }
             }
     }
+#endif
 }
 
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
@@ -509,6 +514,11 @@ void tmap_out(TmaDesc* out, void* dst, int64_t rows, int64_t tokens, int64_t ld)
 
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi, void* stream) {
     if (rows <= 0 || nseg < 1) return;
+#if BASALT_ADA
+    // the product is TMA + block-scaled FP8 MMA (sm_90+/sm_120) with no sm_89 body; only Gemma 4 / Inkling reach it
+    basalt::log::error("basalt", "prefill fp8: the FP8 prompt product has no sm_89 (Ada) kernel in this build");
+    std::exit(1);
+#endif
     if (nseg > MAX_SEG || w_cols % 64 != 0) {
         basalt::log::error("basalt", "prefill fp8: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);

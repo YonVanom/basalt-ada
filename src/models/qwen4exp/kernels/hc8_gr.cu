@@ -7,6 +7,7 @@
 //   up   : mixed[d] = mean_c xn[c,d] * sigmoid(q_up[c*n_embd + d] . lo), and R' into R_out
 //
 // Every token's values come from the same operations in the same order whatever the token count.
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 
@@ -93,6 +94,9 @@ __host__ __device__ constexpr int log2_of(int p) { return p <= 1 ? 0 : 1 + log2_
 // threads consecutive slices (every load coalesced).  Cluster 0 writes rs.
 template <int TT>
 __device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
+#if BASALT_ADA_DEVICE
+    __trap();   // thread-block clusters: an Ada build launches hc8_down_ada_kernel
+#else
     namespace cg = cooperative_groups;
     constexpr int NW = DOWN_THREADS / 32;
     __shared__ float red[NW][DOWN_ROWS + 1][TT];   // the rows' dot products, then the sum of squares
@@ -190,11 +194,118 @@ __device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
     if (grp == 0 && c < p.hc && threadIdx.x < TT)
         p.rs[t0 + threadIdx.x][c] = rsqrtf(part[DOWN_ROWS][threadIdx.x] / (float) p.n + p.eps);
     cl.sync();   // the other CTAs have read this one's partials
+#endif
 }
 template <int TT>
 __global__ void __cluster_dims__(MAX_HC, 1, 1) __launch_bounds__(DOWN_THREADS) hc8_down_kernel(Hc8Gr p) {
     hc8_down<TT>(p, blockIdx.x, blockIdx.y);
 }
+
+#if BASALT_ADA
+// hc8_down without a cluster (Ada, sm_89): one CTA of MAX_HC * DOWN_THREADS threads takes the cluster's DOWN_ROWS rows,
+// thread group c (DOWN_THREADS threads) doing what the cluster's CTA c does, with its partials in this CTA's shared
+// memory and __syncthreads for the cluster barriers. Every value is the same operations in the same order.
+template <int TT>
+__device__ void hc8_down_ada(const Hc8Gr& p, int grp) {
+    constexpr int NW = DOWN_THREADS / 32;
+    __shared__ float red[MAX_HC][NW][DOWN_ROWS + 1][TT];   // per group: the rows' dot products, then the sum of squares
+    __shared__ float part[MAX_HC][DOWN_ROWS + 1][TT];
+    const int c = threadIdx.x / DOWN_THREADS, tx = threadIdx.x % DOWN_THREADS;
+    const int D = p.n * p.hc, nrows = p.lr + p.ninj, ns = p.n / 4;
+    const int8_t* q[DOWN_ROWS];
+    const uint16_t* s[DOWN_ROWS];
+#pragma unroll
+    for (int r = 0; r < DOWN_ROWS; ++r) {
+        const int k = min(grp * DOWN_ROWS + r, nrows - 1);
+        if (k < p.lr) { q[r] = p.qd + (size_t) k * D; s[r] = p.sd + (size_t) k * p.sd_row; }
+        else { q[r] = p.qi + (size_t) (k - p.lr) * D; s[r] = p.si + (size_t) (k - p.lr) * p.si_row; }
+    }
+    const int t0 = p.t_base + (int) blockIdx.z * TT;
+    float acc[DOWN_ROWS + 1][TT], wt[TT];
+#pragma unroll
+    for (int t = 0; t < TT; ++t) {
+        wt[t] = (p.apply && c < p.hc) ? pend_w(p, t0 + t, c) : 0.0f;
+#pragma unroll
+        for (int r = 0; r <= DOWN_ROWS; ++r) acc[r][t] = 0.0f;
+    }
+    if (c < p.hc) {
+        for (int sl = tx; sl < ns; sl += DOWN_THREADS) {
+            const int cn = 4 * sl, col0 = c * p.n + cn, g = col0 / G8;
+            const float4 wn = *reinterpret_cast<const float4*>(p.w_norm + col0);
+            float wq[DOWN_ROWS][4];
+#pragma unroll
+            for (int r = 0; r < DOWN_ROWS; ++r) {
+                const uint32_t w = *reinterpret_cast<const uint32_t*>(q[r] + col0);
+                const float sc = f16f(s[r][g]);
+                wq[r][0] = s8(w, 0) * wn.x * sc; wq[r][1] = s8(w, 1) * wn.y * sc;
+                wq[r][2] = s8(w, 2) * wn.z * sc; wq[r][3] = s8(w, 3) * wn.w * sc;
+            }
+#pragma unroll
+            for (int t = 0; t < TT; ++t) {
+                float4 v = *reinterpret_cast<const float4*>(p.R[t0 + t] + col0);
+                if (p.apply) {
+                    const float4 b = *reinterpret_cast<const float4*>(p.bo[t0 + t] + cn);
+                    v.x = fmaf(b.x, wt[t], v.x); v.y = fmaf(b.y, wt[t], v.y);
+                    v.z = fmaf(b.z, wt[t], v.z); v.w = fmaf(b.w, wt[t], v.w);
+                }
+                float sq = v.x * v.x;
+                sq = fmaf(v.y, v.y, sq); sq = fmaf(v.z, v.z, sq); sq = fmaf(v.w, v.w, sq);
+                acc[DOWN_ROWS][t] += sq;
+#pragma unroll
+                for (int r = 0; r < DOWN_ROWS; ++r) {
+                    float d = wq[r][0] * v.x;
+                    d = fmaf(wq[r][1], v.y, d); d = fmaf(wq[r][2], v.z, d); d = fmaf(wq[r][3], v.w, d);
+                    acc[r][t] += d;
+                }
+            }
+        }
+    }
+    const int warp = tx >> 5, lane = tx & 31;
+    {   // the rows' dot products (value r * TT + t), then the sums of squares (value t), as reduce-scatters
+        constexpr int P1 = pow2_at_least(DOWN_ROWS * TT), P2 = pow2_at_least(TT);
+        static_assert(P1 <= 32, "a warp holds every row's dot products");
+        float v1[P1], v2[P2];
+#pragma unroll
+        for (int i = 0; i < P1; ++i) v1[i] = i < DOWN_ROWS * TT ? acc[i / TT][i % TT] : 0.0f;
+#pragma unroll
+        for (int i = 0; i < P2; ++i) v2[i] = i < TT ? acc[DOWN_ROWS][i] : 0.0f;
+        constexpr int S1 = 5 - log2_of(P1), S2 = 5 - log2_of(P2);
+        const float t1 = warp_reduce_scatter<P1>(v1, lane), t2 = warp_reduce_scatter<P2>(v2, lane);
+        const int i1 = lane >> S1, i2 = lane >> S2;
+        if ((lane & ((1 << S1) - 1)) == 0 && i1 < DOWN_ROWS * TT) red[c][warp][i1 / TT][i1 % TT] = t1;
+        if ((lane & ((1 << S2) - 1)) == 0 && i2 < TT) red[c][warp][DOWN_ROWS][i2] = t2;
+    }
+    __syncthreads();
+    if (tx < (DOWN_ROWS + 1) * TT) {
+        const int r = tx / TT, t = tx % TT;
+        float v = 0.0f;
+        for (int w = 0; w < NW; ++w) v += red[c][w][r][t];
+        part[c][r][t] = v;
+    }
+    __syncthreads();
+    for (int i = tx; i < DOWN_ROWS * TT; i += DOWN_THREADS) {
+        const int r = i / TT, t = i % TT, k = grp * DOWN_ROWS + r;
+        if (r % MAX_HC != c || k >= nrows) continue;
+        float v = 0.0f;
+        for (int cc = 0; cc < p.hc; ++cc) {
+            const float* rp = &part[cc][0][0];
+            v = fmaf(rsqrtf(rp[DOWN_ROWS * TT + t] / (float) p.n + p.eps), rp[r * TT + t], v);
+        }
+        if (k < p.lr) {
+            const float x = v / (float) p.hc;
+            p.lo[t0 + t][k] = x / (1.0f + expf(-x));
+        } else {
+            p.inj_out[t0 + t][k - p.lr] = v;
+        }
+    }
+    if (grp == 0 && c < p.hc && tx < TT)
+        p.rs[t0 + tx][c] = rsqrtf(part[c][DOWN_ROWS][tx] / (float) p.n + p.eps);
+}
+template <int TT>
+__global__ void __launch_bounds__(MAX_HC * DOWN_THREADS) hc8_down_ada_kernel(Hc8Gr p) {
+    hc8_down_ada<TT>(p, blockIdx.y);
+}
+#endif
 
 // One warp per output column d: the hc rows c*n + d as 16-byte chunks spread over the lanes, loaded before lo is staged in
 // shared memory; a lane reads its chunk's lo values in a rotated order so the lanes of a phase hit distinct banks.  Then
@@ -354,6 +465,29 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     // whole tiles of 8 tokens side by side in one launch pair, then the rest: every token's values are the same
     // operations whatever its tile or the window's width
     const int full = n_tok / TILE, rest = n_tok % TILE;
+#if BASALT_ADA
+    {   // sm_89: the down kernel's cluster as one CTA (hc8_down_ada_kernel); the same tiles and up kernel
+        const auto pair = [&]<int TT>(unsigned z) {
+            hc8_down_ada_kernel<TT><<<dim3(1u, rows, z), MAX_HC * DOWN_THREADS, 0, st>>>(p);
+            hc8_up_kernel<TT><<<dim3(cols, 1, z), UP_THREADS, 0, st>>>(p);
+        };
+        if (full > 0) {
+            p.t_base = 0;
+            pair.template operator()<TILE>((unsigned) full);
+        }
+        p.t_base = full * TILE;
+        switch (rest) {
+            case 0: break;
+            case 1: pair.template operator()<1>(1u); break;
+            case 2: pair.template operator()<2>(1u); break;
+            case 3: pair.template operator()<3>(1u); break;
+            case 4: pair.template operator()<4>(1u); break;
+            case 5: pair.template operator()<5>(1u); break;
+            case 6: pair.template operator()<6>(1u); break;
+            default: pair.template operator()<7>(1u); break;
+        }
+    }
+#else
     if (full > 0) {
         p.t_base = 0;
         hc8_down_kernel<TILE><<<dim3((unsigned) MAX_HC, rows, (unsigned) full), DOWN_THREADS, 0, st>>>(p);
@@ -371,6 +505,7 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
         case 6: hc8_down_kernel<6><<<down_grid, DOWN_THREADS, 0, st>>>(p); hc8_up_kernel<6><<<up_grid, UP_THREADS, 0, st>>>(p); break;
         default: hc8_down_kernel<7><<<down_grid, DOWN_THREADS, 0, st>>>(p); hc8_up_kernel<7><<<up_grid, UP_THREADS, 0, st>>>(p); break;
     }
+#endif
     static_assert(TILE == 8, "one instantiation per token count below a tile");
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

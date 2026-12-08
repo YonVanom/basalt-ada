@@ -479,6 +479,75 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     extern __shared__ __align__(128) unsigned char fp8_tma_shared[];
     auto* activation = fp8_tma_shared;
     auto* weight = activation + S * BT * BK;
+#if BASALT_ADA_DEVICE
+    // Ada (sm_89): no TMA or mbarrier transaction counts. Every thread (the producer warp too) stages the tiles with
+    // 16-byte cp.async into the layout the TMA box writes (fp8_mma_shared_byte's 128B swizzle), rows past the call's
+    // tokens zero-filled as the tensor map does, S - 1 k tiles ahead; the consumer warps run the same MMA stage over the
+    // same k order, so every output has the Blackwell kernel's chain of k blocks and the epilogue is unchanged.
+    {
+        const auto stage_tiles = [&](int stage, int kt) {
+            const int k0 = (k_begin + kt) * BK;
+            for (int task = threadIdx.x; task < BT * Schedule::kSegmentsPerRow; task += Schedule::kThreads) {
+                const int row = task / Schedule::kSegmentsPerRow, byte = task % Schedule::kSegmentsPerRow * 16;
+                const int token = token_begin + row;
+                const bool valid = token < operands.tokens;
+                cp_async_zfill<16, Cache::cg>(activation + (stage * BT + row) * BK + fp8_mma_shared_byte<Schedule>(row, byte),
+                                              operands.x + static_cast<std::int64_t>(valid ? token : 0) * k + k0 + byte,
+                                              valid ? 16 : 0);
+            }
+            for (int task = threadIdx.x; task < BR * Schedule::kSegmentsPerRow; task += Schedule::kThreads) {
+                const int row = task / Schedule::kSegmentsPerRow, byte = task % Schedule::kSegmentsPerRow * 16;
+                const int parent = row_policy.weight_row(row_begin, row, operands.rows);
+                cp_async<16, Cache::cg>(weight + (stage * BR + row) * BK + fp8_mma_shared_byte<Schedule>(row, byte),
+                                        operands.codes + static_cast<std::int64_t>(parent) * k + k0 + byte);
+            }
+        };
+#pragma unroll
+        for (int stage = 0; stage < S - 1; ++stage) {
+            if (stage < tiles_k) stage_tiles(stage, stage);
+            cp_commit();
+        }
+        const bool consumer = threadIdx.x >= Schedule::kProducerThreads;
+        const int tid = static_cast<int>(threadIdx.x) - Schedule::kProducerThreads;
+        const int warp = tid >> 5, lane = tid & 31;
+        float accumulators[Schedule::kMmaTokens][Schedule::kMmaRows][4] = {};
+        for (int kt = 0; kt < tiles_k; ++kt) {
+            cp_wait<S - 2>();   // k tile kt has landed (this thread's copies) ...
+            __syncthreads();    // ... every thread's, and the slot refilled below was read in the previous step
+            if (kt + S - 1 < tiles_k) stage_tiles((kt + S - 1) % S, kt + S - 1);
+            cp_commit();
+            const int stage = kt % S;
+            if (consumer)
+                fp8_mma_compute_stage<Schedule>(activation + stage * BT * BK, weight + stage * BR * BK, accumulators, warp,
+                                                lane);
+        }
+        cp_wait<0>();
+        if (!consumer) return;   // as the Blackwell producer warp: the epilogue is the consumers'
+        if constexpr (SplitK) {
+            if (partial >= 0) {
+#pragma unroll
+                for (int mt = 0; mt < Schedule::kMmaTokens; ++mt) {
+                    const int token = warp / Schedule::kWarpsRows * Schedule::kWarpTokens + mt * 16 + lane / 4;
+#pragma unroll
+                    for (int mr = 0; mr < Schedule::kMmaRows; ++mr) {
+                        const int row = warp % Schedule::kWarpsRows * Schedule::kWarpRows + mr * 8 + 2 * (lane % 4);
+                        float* destination = partials + std::size_t(partial) * BT * BR + token * BR + row;
+                        *reinterpret_cast<float2*>(destination) =
+                            make_float2(accumulators[mt][mr][0], accumulators[mt][mr][1]);
+                        *reinterpret_cast<float2*>(destination + 8 * BR) =
+                            make_float2(accumulators[mt][mr][2], accumulators[mt][mr][3]);
+                    }
+                }
+                return;
+            }
+        }
+        __syncthreads();
+        fp8_finish_mma_tile<Schedule, FullTokens>(output, epilogue, row_policy, fp8_tma_shared, accumulators,
+                                                  operands.x_scales, operands.scales, row_begin, token_begin,
+                                                  operands.rows, token_offset + count, warp, lane);
+        return;
+    }
+#else
     auto* full = reinterpret_cast<std::uint64_t*>(fp8_tma_shared + fp8_tma_scratch_bytes<Schedule, Epilogue>);
     auto* empty = full + S;
     if (threadIdx.x == 0) {
@@ -550,6 +619,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     fp8_finish_mma_tile<Schedule, FullTokens>(output, epilogue, row_policy, fp8_tma_shared, accumulators,
                                               operands.x_scales, operands.scales, row_begin, token_begin, operands.rows,
                                               token_offset + count, warp, lane);
+#endif
 }
 
 template <class Schedule, class Output, class Epilogue, class RowPolicy>
@@ -601,9 +671,15 @@ template <class Schedule, class Output, class Epilogue, class RowPolicy = Fp8Ide
 void launch_fp8_a8_tma_mma(const Fp8A8Operands& p, Output output, Epilogue epilogue, cudaStream_t stream,
                            float* partials = nullptr, RowPolicy row_policy = {}) {
     constexpr int weight_span = RowPolicy::kPaired ? Schedule::kWarpRows / 2 : Schedule::kBlockRows;
+#if BASALT_ADA
+    // sm_89: the kernel's Ada body stages its tiles with cp.async from the operands; no tensor maps
+    (void) weight_span;
+    const Fp8TmaDescriptors descriptors{};
+#else
     // Descriptors are launch-owned values, copied into kernel parameters during Graph capture.
     const Fp8TmaDescriptors descriptors{fp8_tma_map(p.x, p.tokens, p.k, Schedule::kBlockTokens, Schedule::kBlockK),
                                         fp8_tma_map(p.codes, p.rows, p.k, weight_span, Schedule::kBlockK)};
+#endif
     for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
         const int blocks = p.rows / Schedule::kBlockRows * div_up(count, Schedule::kBlockTokens);
         const auto plan = fp8_tma_split_k_plan<Schedule>(blocks, p.k);

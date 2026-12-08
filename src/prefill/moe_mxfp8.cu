@@ -1,5 +1,6 @@
 // src/prefill/moe_mxfp8.cu - see include/basalt/prefill/moe_mxfp8.hpp.
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -209,6 +210,9 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
 
 template <bool GATHER, bool SWIGLU>
 __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
+#if BASALT_ADA_DEVICE
+    __trap();   // block-scaled MMA (kind::mxf8f6f4): run() refuses on Ada before any launch
+#else
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kBT];
 
@@ -373,6 +377,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
             }
         }
     }
+#endif
 }
 
 }  // namespace
@@ -422,6 +427,11 @@ void quantize_f16(const uint16_t* x, int64_t rows, int64_t cols, int64_t ld, voi
 
 void run(const Product& p, void* stream) {
     if (p.blocks <= 0 || p.n <= 0) return;
+#if BASALT_ADA
+    // the product is block-scaled FP8 MMA (sm_120) with no sm_89 body; only Gemma 4 / Inkling reach it
+    basalt::log::error("basalt", "prefill mxfp8: the MXFP8 expert product has no sm_89 (Ada) kernel in this build");
+    std::exit(1);
+#endif
     if (p.w_rows % kBR != 0 || p.w_cols % kBK != 0 || p.n > 1024) {
         basalt::log::error("basalt", "prefill mxfp8: bad shape [%lld x %lld] n=%d",
                            (long long) p.w_rows, (long long) p.w_cols, p.n);
