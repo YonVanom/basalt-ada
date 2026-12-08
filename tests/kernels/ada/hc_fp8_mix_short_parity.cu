@@ -1,29 +1,36 @@
 // tests/kernels/ada/hc_fp8_mix_short_parity.cu - Ada (sm_89) WS-HCS: the short hyper-connection read at the 2048-wide
-// shape (hc_fp8_mix.cu, Route::Short: combine_stream_encode, down_short_ada with the reduction in its last CTA,
+// shape (hc_fp8_mix.cu, Route::Short: combine_short_ada, down_short_ada with the segment reduction in its last CTA,
 // up_short_ada quantizing the rank vector) against the four-kernel encoded route (Route::EncodedPlain:
 // combine_stream_encode, down_small_ada, finish_small_down, grouped_up_kernel), bit for bit:
+//   - the transposed-MMA probe: sm_89's mma.sync m16n8k16 f16 (FP32 accumulate) k block of the read (two MMAs, the
+//     first from zero) gives every element of A B the same bits as the element of B^T A^T, on E4M3 values (random,
+//     tiny, one large product among tiny ones, large opposite products, equal magnitudes with random signs); and the
+//     probe is sensitive: another k order changes a fifth of the elements
 //   - every combine mode (none, block, parts) with and without the injection rows, out of place and in place, at the
-//     decode widths T 1..8 and the batch widths 9..80 and a few wide windows to 512 (every width to 17, then the tile
-//     edges and a few between), on random data and on adversarial data (zero rows, one huge spike among tiny values,
+//     decode widths T 1..8 and the batch widths to the short read's limit (64: every width to 17, then the tile edges
+//     and a few between), on random data and on adversarial data (zero rows, one huge spike among tiny values,
 //     saturated gates, an infinite block output and the NaNs it makes, near-epsilon rows, all-equal rows, a second
 //     weight set with large codes); every output the engine reads (R_out, mixed, inject_out) compared, the two sides
 //     starting from different poison, and every row past the window checked untouched;
-//   - the dispatch (hc_fp8_mix_read) against the route it takes, and with BASALT_HC_READ=old against the encoded route;
+//   - the dispatch (hc_fp8_mix_read) against the route it takes (the short read to hc_fp8_mix_internal::kShortColumns
+//     tokens), and with BASALT_HC_READ=old against the encoded route;
 //   - 128 consecutive in-place reads (each reads the R the previous one wrote) captured in a graph, replayed three
 //     times, on each route, against the same reads one at a time, at T 1, 2, 4, 8, 16, 33, 64 (the reductions' ticket
 //     counters must return to zero after every read);
 //   - the short read beside a kernel that holds most SMs (its CTAs run a few at a time): same bits.
 // With --bench: us per read, old (four kernels) and new (short), 48 consecutive reads in a graph, weights hot in L2 and
-// cold (the reads cycle through 24 weight sets, more than L2 holds), T 1, 2, 4, 8, 16, 32; old and new alternated
-// (ABAB, --pairs N pairs, default 7), each the median of --reps graph replays; the medians of the pairs are reported,
-// with the GPU's utilization (nvidia-smi, after 100 ms idle) before each pair. Exit 77 without sm_89.
+// cold (the reads cycle through 24 weight sets, more than L2 holds), modes none (in place, as gr_read), block and parts
+// (inject on), T 1, 2, 4, 8, 16, 32 by default; old and new alternated (ABAB, --pairs N pairs, default 7), each the
+// median of --reps graph replays; the medians of the pairs are reported, with the GPU's utilization (nvidia-smi, after
+// 100 ms idle) before each pair. Exit 77 without sm_89.
 //
 //     build/hc_fp8_mix_short_parity [--bench | --bench-only] [--reps N] [--pairs N] [--widths 1,2,..] [--cold 0|1]
-//                                    [--mode block|parts]
+//                                    [--mode none|block|parts]
 #include "../../../src/models/qwen4exp/kernels/hc_fp8_mix_internal.hpp"
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -59,7 +66,7 @@ namespace basalt::kernels::hcs_test {
 
 namespace hi = hc_fp8_mix_internal;
 constexpr int H = hi::kWidth, S4 = hi::kStreams, D = hi::kTotal, LR = hi::kRank, CKP = 8;
-constexpr int TM = 512;         // rows in the buffers: the widest window tested
+constexpr int TM = 80;          // rows in the buffers: the widest window tested
 constexpr int kColdSets = 24;   // more weight bytes than L2 holds
 
 enum class Mode { None, Block, Parts };
@@ -285,6 +292,120 @@ __global__ void hog_kernel(long long cycles) {
     }
 }
 
+// ---- the transposed-MMA probe ---------------------------------------------------------------------------------------
+
+// the read's k block (hc_fp8_mix.cu ada_k32_block on f16 fragments): D (16 x 8) = A (16 x 32) B (32 x 8), A row-major
+// [16][32] f16 bits, B as its 8 columns [8][32]
+__device__ void probe_block(const uint16_t* A, const uint16_t* B, float* D, int lane) {
+    const int g = lane / 4, q = lane % 4;
+    const auto pk = [](uint16_t lo, uint16_t hi) { return (unsigned) lo | ((unsigned) hi << 16); };
+    float d[4];
+    for (int half = 0; half < 2; ++half) {
+        const int k0 = half * 16;
+        const unsigned a0 = pk(A[g * 32 + k0 + 2 * q], A[g * 32 + k0 + 2 * q + 1]);
+        const unsigned a1 = pk(A[(g + 8) * 32 + k0 + 2 * q], A[(g + 8) * 32 + k0 + 2 * q + 1]);
+        const unsigned a2 = pk(A[g * 32 + k0 + 8 + 2 * q], A[g * 32 + k0 + 8 + 2 * q + 1]);
+        const unsigned a3 = pk(A[(g + 8) * 32 + k0 + 8 + 2 * q], A[(g + 8) * 32 + k0 + 8 + 2 * q + 1]);
+        const unsigned b0 = pk(B[g * 32 + k0 + 2 * q], B[g * 32 + k0 + 2 * q + 1]);
+        const unsigned b1 = pk(B[g * 32 + k0 + 8 + 2 * q], B[g * 32 + k0 + 8 + 2 * q + 1]);
+        if (half == 0)
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                         "{%10,%10,%10,%10};\n"
+                         : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+                         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(0.0F));
+        else
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                         "{%0,%1,%2,%3};\n"
+                         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    }
+    D[g * 8 + 2 * q] = d[0];
+    D[g * 8 + 2 * q + 1] = d[1];
+    D[(g + 8) * 8 + 2 * q] = d[2];
+    D[(g + 8) * 8 + 2 * q + 1] = d[3];
+}
+
+// trial t: X [16][32] (tokens), W [16][32] (rank rows): D1 = X W[0..7]^T (down_small_ada's form), D2 = W X[0..7]^T
+// (down_short_ada's form)
+__global__ void probe_kernel(const uint16_t* X, const uint16_t* W, float* D1, float* D2, int n) {
+    const int t = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (t >= n) return;
+    probe_block(X + (size_t) t * 512, W + (size_t) t * 512, D1 + (size_t) t * 128, lane);
+    probe_block(W + (size_t) t * 512, X + (size_t) t * 512, D2 + (size_t) t * 128, lane);
+}
+
+bool transposed_mma_probe() {
+    constexpr int n = 1 << 16;
+    std::mt19937 rng(7);
+    std::vector<uint16_t> e4m3_f16(256);   // every E4M3 code as f16 bits (the NaN codes as zero: never a weight)
+    for (int c = 0; c < 256; ++c) {
+        const int sign = c >> 7, e = (c >> 3) & 15, m = c & 7;
+        const float v = (e == 0 ? std::ldexp((float) m, -9) : std::ldexp(1.F + m / 8.F, e - 7)) * (sign ? -1.F : 1.F);
+        e4m3_f16[c] = (c & 0x7f) == 0x7f ? 0 : __half_as_ushort(__float2half_rn(v));
+    }
+    std::vector<uint16_t> X((size_t) n * 512), W((size_t) n * 512);
+    std::uniform_int_distribution<int> code(0, 255), small(0, 40), pos(0, 31), style(0, 4);
+    for (int t = 0; t < n; ++t) {
+        const int st = style(rng);
+        uint16_t* x = X.data() + (size_t) t * 512;
+        uint16_t* w = W.data() + (size_t) t * 512;
+        for (int i = 0; i < 512; ++i) {
+            int cx = code(rng), cw = code(rng);
+            if (st == 1) cx = (cx & 0x80) | small(rng);   // tiny activations
+            if (st == 2 && i % 32 != pos(rng)) cx = (cx & 0x80) | small(rng), cw = (cw & 0x80) | small(rng);
+            x[i] = e4m3_f16[cx];
+            w[i] = e4m3_f16[cw];
+        }
+        if (st == 3)   // two large opposite products a row among the rest
+            for (int r = 0; r < 16; ++r) x[r * 32 + pos(rng)] = e4m3_f16[0x7e], x[r * 32 + pos(rng)] = e4m3_f16[0xfe];
+        if (st == 4)   // equal magnitudes, random signs: exact cancellations
+            for (int i = 0; i < 512; ++i) {
+                x[i] = e4m3_f16[(code(rng) & 0x80) | 0x40];
+                w[i] = e4m3_f16[(code(rng) & 0x80) | 0x38 | (code(rng) & 7)];
+            }
+    }
+    uint16_t *dx, *dw;
+    float *d1, *d2;
+    CK(cudaMalloc(&dx, X.size() * 2));
+    CK(cudaMalloc(&dw, W.size() * 2));
+    CK(cudaMalloc(&d1, (size_t) n * 128 * 4));
+    CK(cudaMalloc(&d2, (size_t) n * 128 * 4));
+    const auto run_probe = [&](std::vector<float>& D1, std::vector<float>& D2) {
+        CK(cudaMemcpy(dx, X.data(), X.size() * 2, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dw, W.data(), W.size() * 2, cudaMemcpyHostToDevice));
+        probe_kernel<<<n / 8, 256>>>(dx, dw, d1, d2, n);
+        CK(cudaGetLastError());
+        D1.resize((size_t) n * 128);
+        D2.resize((size_t) n * 128);
+        CK(cudaMemcpy(D1.data(), d1, D1.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(D2.data(), d2, D2.size() * 4, cudaMemcpyDeviceToHost));
+    };
+    std::vector<float> D1, D2, P1, P2;
+    run_probe(D1, D2);
+    size_t diff = 0, compared = 0;
+    for (int t = 0; t < n; ++t)   // D1[token i][row j] against D2[row j][token i], tokens 0..7
+        for (int i = 0; i < 8; ++i)
+            for (int j = 0; j < 8; ++j, ++compared)
+                diff += std::memcmp(&D1[(size_t) t * 128 + i * 8 + j], &D2[(size_t) t * 128 + j * 8 + i], 4) != 0;
+    // sensitivity: k reversed inside each 16-wide half of every row (the same products, another summation order)
+    for (size_t r = 0; r < X.size() / 16; ++r)
+        for (int k = 0; k < 8; ++k) {
+            std::swap(X[r * 16 + k], X[r * 16 + 15 - k]);
+            std::swap(W[r * 16 + k], W[r * 16 + 15 - k]);
+        }
+    run_probe(P1, P2);
+    size_t order = 0;
+    for (size_t i = 0; i < D1.size(); ++i) order += std::memcmp(&D1[i], &P1[i], 4) != 0;
+    CK(cudaFree(dx));
+    CK(cudaFree(dw));
+    CK(cudaFree(d1));
+    CK(cudaFree(d2));
+    const bool ok = diff == 0 && order > 0;
+    std::printf("%s transposed-MMA probe: %zu elements of A B against B^T A^T, %zu differ in bits; another k order "
+                "changes %zu of %zu (the probe sees order)\n", ok ? "ok  " : "FAIL", compared, diff, order, D1.size());
+    return ok;
+}
+
 // ---- timing ---------------------------------------------------------------------------------------------------------
 
 struct TimedGraph {
@@ -493,8 +614,9 @@ int main_(int argc, char** argv) {
         bench(d, sets, reps, pairs, bench_widths);
         return 0;
     }
+    if (!transposed_mma_probe()) ++fails;
     const std::vector<int> widths = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20, 24, 31, 32, 33,
-                                     40, 47, 48, 49, 63, 64, 65, 80, 100, 128, 200, 511, 512};
+                                     40, 47, 48, 49, 63, 64};
     const HostInputs data[2] = {random_inputs(rng), adversarial_inputs(rng)};
     const char* const data_name[2] = {"random", "adversarial"};
     for (int di = 0; di < 2; ++di) {
@@ -518,7 +640,7 @@ int main_(int argc, char** argv) {
                                             in_place ? "in place" : "out of place", x.r, x.mixed, x.inject, x.past);
                             }
                         }
-                    std::printf("%-11s weights %d mode %-5s inject %d: short vs four kernels, T 1..512 (%zu widths) out of "
+                    std::printf("%-11s weights %d mode %-5s inject %d: short vs four kernels, T 1..64 (%zu widths) out of "
                                 "place and in place, values that differ in bits: R_out %zu mixed %zu inject %zu, past the "
                                 "window %zu (non-finite mixed values compared: %zu)\n",
                                 data_name[di], wi, mode_name(mode), inject, widths.size(), total.r, total.mixed,
@@ -532,7 +654,7 @@ int main_(int argc, char** argv) {
     for (int old_env = 0; old_env < 2; ++old_env) {
         if (old_env) setenv("BASALT_HC_READ", "old", 1);
         size_t diffs = 0;
-        for (int T : {1, 2, 8, 16, 64, 65, 80, 512})
+        for (int T : {1, 2, 7, 8, 9, 16, 64, 65, 80})
             for (Mode mode : {Mode::Block, Mode::Parts}) {
                 const Out a = run(d, sets[0], T, mode, true, false, kDispatch, 0xff);
                 const Out b = run(d, sets[0], T, mode, true, false, !old_env && T <= hi::kShortColumns ? kNew : kOld, 0x7f);
@@ -545,7 +667,7 @@ int main_(int argc, char** argv) {
                 }
             }
         unsetenv("BASALT_HC_READ");
-        std::printf("dispatch%s vs the route it takes (short to %d tokens), T 1..512: values that differ %zu\n",
+        std::printf("dispatch%s vs the route it takes (short to %d tokens), T 1..80: values that differ %zu\n",
                     old_env ? " with BASALT_HC_READ=old" : "", old_env ? 0 : hi::kShortColumns, diffs);
     }
 

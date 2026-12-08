@@ -732,19 +732,32 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
 #if BASALT_ADA
 // ---- Ada (sm_89): the short read (WS-HCS) ---------------------------------------------------------------------------
 //
-// The encoded route without finish_small_down: the same arithmetic in the same order, in three kernels.
-//   combine_stream_encode   unchanged
-//   down_short_ada          down_small_ada's partials (same CTA tile, MMA chain and k order); the last of a row block's
-//                           16 K-segment CTAs to finish (a ticket) reduces the 16 partials of its rows and applies the
-//                           SiLU as finish_small_down does, writing the FP32 rank vector; row block 0's last CTA also
-//                           sums the injection partials
-//   up_short_ada            grouped_up_kernel quantizing the rank vector itself (its Latent path's arithmetic, per
-//                           16-column tile) while its weight tiles load
-// The rank maximum is order-free (fmaxf over the absolute values), so the codes and scales are finish_small_down's.
+// The encoded route (combine_stream_encode, down_small_ada, finish_small_down, grouped_up_kernel) in three kernels, the
+// same arithmetic in the same order, so the same bits:
+//   combine_short_ada   combine_stream_encode, its row's loads issued before its constant rows'; its extra CTAs pull
+//                       the down and the up product's rows into L2
+//   down_short_ada      down_small_ada's partials (a K segment's 16 k blocks summed in k order), the k blocks spread
+//                       over four warps and formed as the transposed MMA; the last of a row block's 16 K-segment CTAs
+//                       to take a ticket reduces the segments and applies the SiLU as finish_small_down does, and
+//                       writes the FP32 rank vector (in kLatentReplicas copies); the column tile's first CTA sums the
+//                       injection partials
+//   up_short_ada        grouped_up_kernel quantizing the rank vector itself, as finish_small_down quantizes it (the
+//                       maximum is order-free: fmaxf over absolute values), while its weight tiles load
+// The finish kernel's launch and its two memory round trips become one ticket in the down kernel. Windows to
+// kShortMaxColumns tokens; the dispatch takes it to hi::kShortColumns (BASALT_HC_READ=old: never).
 
-// combine_stream_encode with its constant operands (the norm gain, the injection rows) loaded before the residual
-// rows and their reduction, and extra CTAs that pull the down product's rows and then the up product's into L2: the
-// same arithmetic in the same order
+constexpr int kShortMaxColumns = 64;   // the widest window the short read takes (its scratch)
+constexpr int kShortTile = 8;          // the down kernel's column tile (the transposed MMA form's N)
+constexpr int kShortRowBlocks = G::kRank / 16;   // the down kernel's 16-row blocks
+static_assert(hi::kShortColumns <= kShortMaxColumns && kShortMaxColumns % 16 == 0);
+// Every up CTA reads the window's whole rank vector: from one copy, that is one L2 hot spot (on the 4090 it delayed
+// the up kernel by about 0.5 us); up CTA i reads copy i % kLatentReplicas.
+constexpr int kLatentReplicas = 8;
+constexpr std::size_t kLatentStride = (std::size_t) kShortMaxColumns * G::kRank;   // floats between copies
+
+// combine_stream_encode with its constant operands (the norm gain, the injection rows) loaded before the reduction
+// (after the row's own loads: on the 4090 an SM fills from L2 at about 40 bytes a cycle, and a CTA loads 40 KiB), and
+// extra CTAs that pull the down product's rows and then the up product's into L2: the same arithmetic in the same order
 constexpr int kShortCombinePrefetchCtas = 16;
 
 __device__ __forceinline__ Bf16x8Pack normalize8_gain(const float (&v)[8], float4 g0, float4 g1, float inverse) {
@@ -856,16 +869,6 @@ __global__ __launch_bounds__(256) void combine_short_ada(Inputs o, const Bf* wei
     store_vec(codes + start, load_vec<uint2>(bits));
 }
 
-// The ticket counters: one a (row block, column tile), zeroed once with the scratch and by each reduction's CTA.
-constexpr int kShortRowBlocks = G::kRank / 16;
-constexpr int kShortPrefetchCtas = 16;
-constexpr int kShortTile = 8;   // the down kernel's column tile (8: the transposed MMA form, see DownShort)
-constexpr bool kShortUpPrefetch = true;   // the combine's extra CTAs pull the up rows too (else the down kernel's)
-// The FP32 rank vector is written in kLatentReplicas copies (kLatentStride floats apart), up CTA i reading copy
-// i % kLatentReplicas: every up CTA reads the whole vector, and one copy would be one hot spot in L2.
-constexpr int kLatentReplicas = 8;
-constexpr std::size_t kLatentStride = (std::size_t) kMaxColumns * G::kRank;
-
 // mma_fp8_e4m3's k block on Ada without the final add: the block's FP32 partial d (two f16 MMAs from zero, the
 // instructions of ada_mma_k32_f16)
 __device__ __forceinline__ void ada_k32_block(float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
@@ -885,56 +888,43 @@ __device__ __forceinline__ void ada_k32_block(float (&d)[4], unsigned a0, unsign
 #endif
 }
 
-// down_small_ada's CTA tile (Rows rank rows x Columns tokens of one K segment, the same shared layout and fragments)
-// on one warp per k128 stage: each warp forms its four k blocks' partials d (mma_fp8_e4m3 without its add), and the
-// tile's sums are 0 + d0 + d1 + ... + d15 in k order, as the single warp's chain adds them. Then the ticket: the last of
-// the row block's 16 K-segment CTAs reduces the segments as finish_small_down does.
-// Columns 8 (Swap): the k block as the transposed product, the 16 rank rows the MMA's M and the 8 tokens its N (one
-// MMA pair a k block instead of two): every product of an output element in the same f16 MMA k position as in
-// down_small_ada's form, and sm_89's MMA gives an element the same bits in either role (tests/kernels/ada/
-// hc_fp8_mix_short_parity.cu, the MMA transpose probe, and the read against the four kernels).
-template <class Sg, int Columns>
+// down_small_ada's tile of one K segment, 16 rank rows by kShortTile tokens, in the same shared layout (its swizzle)
+// and with the same fragments, one warp per k128 stage: a warp forms its four k blocks' FP32 partials d
+// (mma_fp8_e4m3 without its add), and the segment's sums are 0 + d0 + d1 + ... + d15 in k order, as down_small_ada's
+// chain adds them. A k block is the transposed MMA: the rank rows its M (A fragments of the weight tile), the tokens
+// its N (B fragments of the code tile), one MMA pair a block where down_small_ada has two. Each product of an output
+// element keeps its f16 MMA k position (the same permutation for A and B), and sm_89's MMA gives an element the same
+// bits as either operand (tests/kernels/ada/hc_fp8_mix_short_parity.cu: the transposed-MMA probe, and the reads).
+// Then the ticket: the last of the row block's 16 K-segment CTAs reduces the segments as finish_small_down does.
+template <class Sg>
 struct DownShort {
-    using S = SmallDownSchedule<Sg, 16>;   // down_small_ada's 16-token tile: its shared layout (swizzle) and fragments
-    static constexpr bool kSwap = Columns == 8;
+    using S = SmallDownSchedule<Sg, 16>;   // down_small_ada's tile: its shared layout and fragment addressing
+    static constexpr int kColumns = kShortTile;
     static constexpr int kRows = S::kBlockRows, kK = S::kBlockK, kSteps = Sg::kSegmentK / kK;
     static constexpr int kWarps = kSteps, kThreads = kWarps * 32;
     static constexpr int kBlocks = Sg::kSegmentK / 32;   // the k blocks of the segment
-    static constexpr int kOperandBytes = kSteps * (Columns + kRows) * kK;
-    // the k blocks' fragments [block][tile][lane][4]: two 16 x 8 tiles (token rows, rank rows 0..7 / 8..15), or one
-    // (Swap: rank rows, tokens)
-    static constexpr int kTiles = kSwap ? 1 : S::kMmaRows;
-    static constexpr int kPartialFloats = kBlocks * kTiles * 32 * 4;
+    static constexpr int kOperandBytes = kSteps * (kColumns + kRows) * kK;
+    static constexpr int kPartialFloats = kBlocks * 32 * 4;   // the k blocks' fragments [block][lane][4]
     static constexpr int kSharedBytes = kOperandBytes + kPartialFloats * 4;
-    static_assert(S::kMmaTokens == 1 && S::kWarpsRows == 1 && S::kWarpsTokens == 1 && S::kMmaK == 4);
-    static_assert(Columns == 8 || Columns == 16);
-    static_assert(Columns * kRows == kTiles * kThreads);   // one sum a thread a tile
+    static_assert(S::kMmaTokens == 1 && S::kWarpsRows == 1 && S::kWarpsTokens == 1 && S::kMmaK == 4 && kRows == 16);
+    static_assert(kColumns == 8 && kColumns * kRows == kThreads);   // a thread a sum
+    static_assert(Sg::kRank / kRows == kShortRowBlocks);
 };
 
-template <class Sg, int Columns>
-__global__ __launch_bounds__(DownShort<Sg, Columns>::kThreads) void down_short_ada(
+template <class Sg>
+__global__ __launch_bounds__(DownShort<Sg>::kThreads) void down_short_ada(
     const std::uint8_t* codes, const std::uint8_t* weights, const Bf* weight_scales, const float* controls, int columns,
-    float* partials, float* values, float* injection, unsigned* counters, const std::uint8_t* prefetch) {
-    using D = DownShort<Sg, Columns>;
+    float* partials, float* values, float* injection, unsigned* counters) {
+    using D = DownShort<Sg>;
     using S = typename D::S;
-    constexpr int Rows = D::kRows, K = D::kK, Threads = D::kThreads, Parts = Sg::kSegmentPartitions;
-    constexpr int Steps = D::kSteps, Chunks = K / 16;
+    constexpr int Rows = D::kRows, Columns = D::kColumns, K = D::kK, Threads = D::kThreads;
+    constexpr int Parts = Sg::kSegmentPartitions, Steps = D::kSteps, Chunks = K / 16;
     static_assert(Sg::kSegmentK % K == 0 && Sg::kRank % Rows == 0 && Sg::kTokenMajorPartials);
-    static_assert(Sg::kRank / Rows == kShortRowBlocks);
     extern __shared__ __align__(128) unsigned char storage[];
     auto* x = storage;                    // [Steps][Columns][K]
     auto* w = x + Steps * Columns * K;    // [Steps][Rows][K]
     auto* block_partials = reinterpret_cast<float*>(storage + D::kOperandBytes);
     const int tid = threadIdx.x;
-    // the CTAs past the tiles' (kShortPrefetchCtas, in the first column row) only pull the up product's rows into L2:
-    // apart from the ticket's fence, which would wait for their requests
-    if ((int) blockIdx.x >= Sg::kRank / Rows * Parts) {
-        if (prefetch != nullptr && blockIdx.y == 0)
-            prefetch_l2_spread(prefetch, (std::size_t) Sg::kTotal * Sg::kRank,
-                               ((int) blockIdx.x - Sg::kRank / Rows * Parts) * Threads + tid,
-                               ((int) gridDim.x - Sg::kRank / Rows * Parts) * Threads);
-        return;
-    }
     const int row = blockIdx.x / Parts * Rows;
     const int part = blockIdx.x % Parts;
     const int k0 = part * Sg::kSegmentK;
@@ -963,7 +953,7 @@ __global__ __launch_bounds__(DownShort<Sg, Columns>::kThreads) void down_short_a
     }
     cp_wait<0>();
     __syncthreads();
-    {   // warp kt: the stage's four k blocks, fp8_mma_compute_stage's fragments (the CTA's one warp tile)
+    {   // warp kt: the stage's four k blocks (fp8_mma_compute_stage's fragment addressing, A and B exchanged)
         const int kt = tid / 32, lane = tid % 32;
         const std::uint8_t* xs = x + kt * Columns * K;
         const std::uint8_t* ws = w + kt * Rows * K;
@@ -971,7 +961,7 @@ __global__ __launch_bounds__(DownShort<Sg, Columns>::kThreads) void down_short_a
         const int a_row = (lane & 7) + ((a_matrix & 1) << 3), a_byte = (a_matrix >> 1) * 16;
         const int b_row = lane & 7, b_byte = ((lane >> 3) & 1) * 16;
 #pragma unroll
-        for (int k_step = 0; k_step < S::kMmaK && D::kSwap; ++k_step) {
+        for (int k_step = 0; k_step < S::kMmaK; ++k_step) {
             unsigned a[4], b[2];
             ldmatrix_x4(a[0], a[1], a[2], a[3],
                         smem_addr(ws + a_row * K + fp8_mma_shared_byte<S>(a_row, k_step * 32 + a_byte)));
@@ -980,48 +970,20 @@ __global__ __launch_bounds__(DownShort<Sg, Columns>::kThreads) void down_short_a
             ada_k32_block(d, a[0], a[1], a[2], a[3], b[0], b[1]);
             store_vec(block_partials + ((kt * S::kMmaK + k_step) * 32 + lane) * 4, make_float4(d[0], d[1], d[2], d[3]));
         }
-#pragma unroll
-        for (int k_step = 0; k_step < S::kMmaK && !D::kSwap; ++k_step) {
-            unsigned a[4], b[S::kMmaRows][2];
-            ldmatrix_x4(a[0], a[1], a[2], a[3],
-                        smem_addr(xs + a_row * K + fp8_mma_shared_byte<S>(a_row, k_step * 32 + a_byte)));
-#pragma unroll
-            for (int mr = 0; mr < S::kMmaRows; ++mr) {
-                const int r = mr * 8 + b_row;
-                ldmatrix_x2(b[mr][0], b[mr][1], smem_addr(ws + r * K + fp8_mma_shared_byte<S>(r, k_step * 32 + b_byte)));
-            }
-#pragma unroll
-            for (int mr = 0; mr < S::kMmaRows; ++mr) {
-                float d[4];
-                ada_k32_block(d, a[0], a[1], a[2], a[3], b[mr][0], b[mr][1]);
-                store_vec(block_partials + (((kt * S::kMmaK + k_step) * S::kMmaRows + mr) * 32 + lane) * 4,
-                          make_float4(d[0], d[1], d[2], d[3]));
-            }
-        }
     }
     __syncthreads();
-    if constexpr (D::kSwap) {   // thread (lane, i): fragment value i over the k blocks in order
+    {   // thread (lane, i): fragment value i (rank row lane / 4 + 8 (i / 2), token 2 (lane % 4) + i % 2) over the k
+        // blocks in order
         const int lane = tid / 4, i = tid % 4;
         float c = 0;
 #pragma unroll
         for (int blk = 0; blk < D::kBlocks; ++blk) c += block_partials[(blk * 32 + lane) * 4 + i];
         const int r = lane / 4 + 8 * (i / 2), token = 2 * (lane % 4) + i % 2;
         if (token0 + token < columns) partials[((token0 + token) * Parts + part) * Sg::kRank + row + r] = c;
-    } else {   // thread (mma row, lane, half): the chain of fragment values 2 half, 2 half + 1 over the k blocks in order
-        const int mr = tid / 64, lane = tid / 2 % 32, half = tid % 2;
-        float c0 = 0, c1 = 0;
-#pragma unroll
-        for (int blk = 0; blk < D::kBlocks; ++blk) {
-            const float2 d = load_vec<float2>(block_partials + ((blk * S::kMmaRows + mr) * 32 + lane) * 4 + 2 * half);
-            c0 += d.x;
-            c1 += d.y;
-        }
-        const int token = lane / 4 + 8 * half, r = mr * 8 + 2 * (lane % 4);
-        if (token0 + token < columns)
-            store_vec(partials + ((token0 + token) * Parts + part) * Sg::kRank + row + r, make_float2(c0, c1));
     }
-    // the ticket: the CTA's partial stores, a barrier, then one thread's acquire-release atomic (it publishes them,
-    // and the last CTA's loads below see every other CTA's)
+    // the ticket: the CTA's partial stores, a barrier, then one thread's acquire-release atomic (it publishes them, and
+    // the last CTA's loads below see every other CTA's). The counters (one a row block and column tile) start at zero
+    // with the scratch, and the last CTA zeroes its own for the next read.
     __syncthreads();
     unsigned* counter = counters + blockIdx.y * kShortRowBlocks + blockIdx.x / Parts;
     bool last = false;
@@ -1029,41 +991,32 @@ __global__ __launch_bounds__(DownShort<Sg, Columns>::kThreads) void down_short_a
         unsigned ticket;
         asm volatile("atom.add.acq_rel.gpu.u32 %0, [%1], 1;" : "=r"(ticket) : "l"(counter) : "memory");
         last = ticket == Parts - 1;
-        if (last) *counter = 0;   // every CTA of the row block has taken its ticket: ready for the next read
+        if (last) *counter = 0;
     }
     if (!__syncthreads_or(last)) return;
-    // finish_small_down for the row block's rows: the 16 partials in segment order, then the SiLU (every load first)
-    const int valid = min(columns - token0, Columns) * Rows;
-    constexpr int Items = Columns * Rows / Threads;
-    float p[Items][Parts], scale[Items][Parts], row_scale[Items];
-#pragma unroll
-    for (int it = 0; it < Items; ++it) {
-        const int i = tid + it * Threads;
-        const int token = token0 + i / Rows, r = row + i % Rows;
-        row_scale[it] = __bfloat162float(weight_scales[r]);
+    // finish_small_down for the row block's rows, thread (token tid / Rows, row tid % Rows): the 16 partials in segment
+    // order, then the SiLU (every load first)
+    if (tid < min(columns - token0, Columns) * Rows) {
+        const int token = token0 + tid / Rows, r = row + tid % Rows;
+        const float row_scale = __bfloat162float(weight_scales[r]);
+        float p[Parts], scale[Parts];
 #pragma unroll
         for (int q = 0; q < Parts; ++q) {
-            p[it][q] = i < valid ? __ldcg(partials + (token * Parts + q) * Sg::kRank + r) : 0.F;
-            scale[it][q] = i < valid ? controls[token * Parts + q] : 0.F;
+            p[q] = __ldcg(partials + (token * Parts + q) * Sg::kRank + r);
+            scale[q] = controls[token * Parts + q];
         }
-    }
+        float acc = 0;
 #pragma unroll
-    for (int it = 0; it < Items; ++it) {
-        const int i = tid + it * Threads;
-        if (i < valid) {
-            const int token = token0 + i / Rows, r = row + i % Rows;
-            float acc = 0;
+        for (int q = 0; q < Parts; ++q) acc = fmaf(p[q], scale[q], acc);
+        const float v = silu(acc * row_scale * .25F);
 #pragma unroll
-            for (int q = 0; q < Parts; ++q) acc = fmaf(p[it][q], scale[it][q], acc);
-            const float v = silu(acc * row_scale[it] * .25F);
-#pragma unroll
-            for (int c = 0; c < kLatentReplicas; ++c) values[c * kLatentStride + token * Sg::kRank + r] = v;
-        }
+        for (int c = 0; c < kLatentReplicas; ++c) values[c * kLatentStride + token * Sg::kRank + r] = v;
     }
 }
 
-// grouped_up_kernel<Sg, Tokens, false> with the rank vector quantized here as finish_small_down (and the Latent path)
-// quantize it: a warp a token, the maximum over the 256 values (fmaxf, order-free), the codes into the staged layout
+// grouped_up_kernel<Sg, Tokens, false> (its tile of 32 output rows and Tokens columns), the rank vector quantized here
+// as finish_small_down quantizes it: the FP32 values staged first, then a warp a token, the maximum of the 256
+// absolute values (fmaxf, order-free), the scale, the codes into the staged layout
 template <class Sg, int Tokens>
 struct UpShort {
     using S = GroupedUpSchedule<Sg, Tokens>;
@@ -1071,7 +1024,8 @@ struct UpShort {
     static constexpr int kSharedBytes = kLatentOffset + Tokens * Sg::kRank * 4;
 };
 
-// PerWarp: the tokens a warp quantizes (at most 4 PerWarp columns; the dispatch picks the smallest that holds the tile)
+// PerWarp: the tokens a warp quantizes (the tile's first 4 PerWarp columns: the launch picks the smallest that holds
+// the window's columns of the tile; the others are zero)
 template <class Sg, int Tokens, int PerWarp>
 __global__ __launch_bounds__(128, 2) void up_short_ada(const float* latent, const std::uint8_t* weights,
                                                        const Bf* weight_scales, UpOutput output) {
@@ -1118,10 +1072,9 @@ __global__ __launch_bounds__(128, 2) void up_short_ada(const float* latent, cons
     cp_commit();
     cp_wait<1>();
     __syncthreads();
-    // the rank vector, quantized as finish_small_down quantizes it: warp w takes tokens w, w + 4, ...; lane l holds
-    // values 8 l .. 8 l + 7 of the token (one half of a 16-byte segment of the staged row)
-    // a warp's tokens together (their shuffles and divisions interleave); past the window zero codes and scales (the
-    // old route's zero-filled rows), the rows past PerWarp warps' tokens zeroed alone
+    // the rank vector, quantized as finish_small_down quantizes it: warp w takes tokens w, w + 4, ... (together: their
+    // shuffles and divisions interleave); lane l holds values 8 l .. 8 l + 7 of the token (one half of a 16-byte
+    // segment of the staged row). Past the window the codes and scales are zero (the old route's zero-filled rows).
     static_assert(PerWarp >= 1 && PerWarp * (Threads / 32) <= Tokens);
     for (int t = PerWarp * (Threads / 32) + warp; t < Tokens; t += Threads / 32) {
         store_vec(x + t * Group + lane * 8, uint2{0, 0});
@@ -1348,7 +1301,7 @@ struct Scratch {
     Bf* normalized;        // [m][4H]
     float* staged;         // [m][4H] (stream route)
 #if BASALT_ADA
-    float* values;         // [m][R] the short read's FP32 rank vector
+    float* values;         // the short read's FP32 rank vectors, kLatentReplicas copies of [m][R]
     unsigned* counters;    // the short read's tickets, [column tile][row block]
 #endif
 };
@@ -1358,8 +1311,8 @@ constexpr std::size_t kPartialBytes = (std::size_t) G::kRank * 16 * kMaxColumns 
 constexpr std::size_t kNormalizedBytes = (std::size_t) kMaxColumns * G::kTotal * 2;
 constexpr std::size_t kStagedBytes = (std::size_t) 4 * G::kTotal * 4;
 #if BASALT_ADA
-constexpr std::size_t kValuesBytes = kLatentReplicas * kLatentStride * sizeof(float);
-constexpr std::size_t kCounterBytes = (std::size_t) kMaxColumns / kShortTile * kShortRowBlocks * sizeof(unsigned);
+constexpr std::size_t kValuesBytes = kLatentReplicas * kLatentStride * sizeof(float);   // the rank vector's copies
+constexpr std::size_t kCounterBytes = (std::size_t) kShortMaxColumns / kShortTile * kShortRowBlocks * sizeof(unsigned);
 constexpr std::size_t kSlotBytes =
     kCodesBytes + kControlBytes + kPartialBytes + kNormalizedBytes + kStagedBytes + kValuesBytes + kCounterBytes;
 #else
@@ -1580,15 +1533,19 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bo
 }
 
 #if BASALT_ADA
-// the short read (WS-HCS): combine_stream_encode, down_short_ada, up_short_ada; the encoded route's bits
+// the short read (WS-HCS): combine_short_ada, down_short_ada, up_short_ada; the encoded route's bits
 void launch_short(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
     const int m = r.in.columns;
+    if (m > kShortMaxColumns) {
+        basalt::log::error("basalt", "hc read: the short read takes at most %d tokens (%d)", kShortMaxColumns, m);
+        std::abort();
+    }
     with_mode(mode, [&]<Mode M>() {
         const auto submit = [&]<bool Inject>() {
             with_segments(m, [&]<class Sg, int>() {
                 // the caller's PdlScope says whether the read follows a kernel (and takes its plain launch here)
                 launch_pdl(combine_short_ada<Sg, M, Inject>, dim3(m * G::kStreams + kShortCombinePrefetchCtas), dim3(256), 0,
-                           stream, r.in, r.inject, s.codes, s.controls, s.normalized, kShortUpPrefetch ? r.up.codes : nullptr);
+                           stream, r.in, r.inject, s.codes, s.controls, s.normalized, r.up.codes);
                 FP8_TMA_CUDA_CHECK(cudaGetLastError());
             });
         };
@@ -1599,15 +1556,12 @@ void launch_short(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
     });
     using Sg = Segment<16, 16>;
     {
-        constexpr int T = kShortTile;
-        using D = DownShort<Sg, T>;
-        constexpr auto kernel = down_short_ada<Sg, T>;
+        using D = DownShort<Sg>;
+        constexpr auto kernel = down_short_ada<Sg>;
         const int bytes = prepare_shared<D::kSharedBytes, kernel, true>();
-        // the first column row's extra CTAs pull the up product's rows into L2 (the other rows' return at once)
-        const dim3 grid(G::kRank / D::kRows * Sg::kSegmentPartitions + (kShortUpPrefetch ? 0 : kShortPrefetchCtas), div_up(m, T));
-        kernel<<<grid, D::kThreads, bytes, stream>>>(s.codes, r.down.codes,
-                                                                reinterpret_cast<const Bf*>(r.down.scales), s.controls, m,
-                                                                s.partials, s.values, r.inject_out, s.counters, r.up.codes);
+        const dim3 grid(G::kRank / D::kRows * Sg::kSegmentPartitions, div_up(m, D::kColumns));
+        kernel<<<grid, D::kThreads, bytes, stream>>>(s.codes, r.down.codes, reinterpret_cast<const Bf*>(r.down.scales),
+                                                     s.controls, m, s.partials, s.values, r.inject_out, s.counters);
         FP8_TMA_CUDA_CHECK(cudaGetLastError());
     }
     {
@@ -1619,7 +1573,7 @@ void launch_short(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
                 s.values, r.up.codes, reinterpret_cast<const Bf*>(r.up.scales), UpOutput{s.normalized, r.mixed, m});
             FP8_TMA_CUDA_CHECK(cudaGetLastError());
         };
-        if (m <= 4)
+        if (m <= 4)   // a warp quantizes one column of the tile
             submit.template operator()<1>();
         else if (m <= 8)
             submit.template operator()<2>();
