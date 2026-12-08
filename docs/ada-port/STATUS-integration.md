@@ -64,3 +64,16 @@ generation; a 607,008-token prompt read in 44 s (13,776 tok/s), needle found, 13
 - No zero-doorbell graph and no tile experts, even when every expert is resident.
 - cuBLAS BF16/F16 prompt products can depend on the chunk width on sm_89 (see STATUS-tests.md).
 - Not ported (non-goals): multi-GPU modes, vision/video, other models' FP4/FP8 prompt products (they refuse sm_89).
+
+## Test suite (after the test cleanup, STATUS-tests.md)
+
+`ctest` in the Ada build: 99% passed, 2 failed out of 306 (`pdl_order` disabled on sm_89: it looks for sm_90
+instructions). 289 ran and passed, 15 skip with a printed reason (paths that cannot run on sm_89 and that the engine does
+not take there). The two failures, `loader_test` and `path_utf8_test`, fail the same way at the pre-port base 03718b9.
+
+The cleanup also made the BF16 / F16 prompt products width-independent on sm_89 (`prefill/gemm.cu`): the published pack's
+main products do not use them, and a re-run after it gave bitwise the same wikitext rows (20 chunks) and the same speed
+(pp16384 11,007, pp32768 15,434, struct 520, prose 245 tok/s; conv 271 at 64.6% acceptance, a sampled fixture).
+
+Known gap: `native_expert_grouped` still launches trap-bodied stream kernels for 2304 x 1152 NVFP4 / MXFP8 experts on
+sm_89; no qwen4exp shape has that width.
