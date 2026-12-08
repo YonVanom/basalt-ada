@@ -94,7 +94,7 @@ __global__ void __launch_bounds__(256, 2)
     constexpr int N = 64;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     S& s = *reinterpret_cast<S*>(smem_raw);
-    const int qi = (int) blockIdx.x / n_kv_heads, head = (int) blockIdx.x % n_kv_heads;   // the KV heads of a query side by side
+    const int qi = blockIdx.x, head = blockIdx.z;   // one KV head's pages stay resident across neighboring queries
     if (tiles[qi / UQ].count != UFALLBACK) return;
     const int end = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
     if (end <= 0) return;
@@ -407,7 +407,7 @@ bool launch_split_ada(const void* q, const QsaAttnPools& pools, const int32_t* i
     if (!Q8 || ada_attn_old())
         return launch_split_d<Q8, GATE, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, qf, o16, rq, st);
     if (!split_ada_ready<GATE, BF>()) return false;
-    split_ada_kernel<GATE, BF><<<dim3((unsigned) (n_q * s.n_head_kv)), 256, (int) sizeof(SplitAdaSmem), st>>>(
+    split_ada_kernel<GATE, BF><<<dim3((unsigned) n_q, 1, (unsigned) s.n_head_kv), 256, (int) sizeof(SplitAdaSmem), st>>>(
         q, pools, ids, steps, (int) cap, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
     return true;
 }
