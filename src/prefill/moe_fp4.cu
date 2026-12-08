@@ -17,6 +17,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include "basalt/log.hpp"
+#include "basalt/core/cuda_cc.hpp"
+#if BASALT_ADA_DEVICE
+#include "ada_e2m1_round.cuh"   // sm_89: the FP32 -> E2M1 rounding in software
+#endif
 
 namespace basalt::prefill::fp4 {
 namespace {
@@ -142,8 +146,12 @@ __device__ __forceinline__ void e2m1_block(const float* x, float inv, uint32_t* 
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         unsigned short c;
+#if BASALT_ADA_DEVICE
+        c = ada::e2m1x2_rn(x[j + 8] * inv, x[j] * inv);   // sm_89: no e2m1 cvt
+#else
         asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
             : "=h"(c) : "f"(x[j] * inv), "f"(x[j + 8] * inv));
+#endif
         w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
     }
 }
@@ -274,8 +282,12 @@ __global__ void quantize_kernel(const XT* __restrict__ x, const int32_t* __restr
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 unsigned short c;
+#if BASALT_ADA_DEVICE
+                c = ada::e2m1x2_rn(v[j + 8], v[j]);   // sm_89: no e2m1 cvt
+#else
                 asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
                     : "=h"(c) : "f"(v[j]), "f"(v[j + 8]));
+#endif
                 w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
             }
         }
@@ -523,6 +535,9 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
 // used for both.
 template <bool GATHER, bool SWIGLU, bool FLAT = false, bool TWO = false>
 __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
+#if BASALT_ADA_DEVICE
+    __trap();   // Ada port: no block-scaled FP4 MMA / TMA on sm_89; the host never launches this there
+#else
     constexpr int TM = TWO ? 2 : 1, NS = stages<TM>();
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kBlockTiles * kTileTokens];
@@ -676,6 +691,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                 for (int r = 0; r < 4; ++r) *(float2*) (out + 8 * r) = make_float2(acc[mt][r][2 * h] * g, acc[mt][r][2 * h + 1] * g);
             }
         }
+#endif
 }
 
 // 256 weight rows x 128 tokens (2 tiles), 2 activation terms, 2 pipeline stages (76 KiB smem): halves activation
@@ -729,6 +745,9 @@ __device__ __forceinline__ void load_stage256(int stage, int kt, uint8_t* smem, 
 
 template <bool GATHER, bool SWIGLU>
 __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a) {
+#if BASALT_ADA_DEVICE
+    __trap();   // Ada port: no block-scaled FP4 MMA / TMA on sm_89; the host never launches this there
+#else
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kBlockTiles * kTileTokens];
     const int rb = blockIdx.x, y = blockIdx.y;
@@ -886,6 +905,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
                 for (int r = 0; r < 8; ++r) *(float2*) (out + 8 * r) = make_float2(acc[mt][r][2 * h] * g, acc[mt][r][2 * h + 1] * g);
             }
         }
+#endif
 }
 
 __global__ void tails_kernel(GemmArgs a, size_t off, int n, float* dst) {
@@ -914,6 +934,9 @@ struct BatchGemmArgs {
 
 template <bool GATHER, bool SWIGLU>
 __global__ __launch_bounds__(kThreads, 1) void batch_gemm_kernel(const BatchGemmArgs a) {
+#if BASALT_ADA_DEVICE
+    __trap();   // Ada port: no block-scaled FP4 MMA / TMA on sm_89; the host never launches this there
+#else
     constexpr int TM = 1, NS = stages<TM>();
     const int b0 = a.blk_off[0], b_end = a.blk_off[a.n];
     const int y = b0 + (int) blockIdx.y;
@@ -1046,6 +1069,7 @@ __global__ __launch_bounds__(kThreads, 1) void batch_gemm_kernel(const BatchGemm
                 for (int r = 0; r < 4; ++r) *(float2*) (out + 8 * r) = make_float2(acc[mt][r][2 * h] * g, acc[mt][r][2 * h + 1] * g);
             }
         }
+#endif
 }
 
 // Single-pass BF16 -> FP4 quantizer for cols = 640 or 512 (NBL = 2 or 1): reads each row once into registers (half the traffic of FP32
@@ -1231,6 +1255,9 @@ __device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.
 template <bool GATE>
 __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_constant__ Maps maps,
                                                                   const __grid_constant__ Args a) {
+#if BASALT_ADA_DEVICE
+    __trap();   // Ada port: no block-scaled FP4 MMA / TMA on sm_89; the host never launches this there
+#else
     using S = Shape<GATE>;
     const int row_tiles = a.rows / S::features;
     const int32_t* const bo = GATE ? a.blk_gate : a.blk_off;
@@ -1455,6 +1482,7 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
             }
         }
     }
+#endif
 }
 
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
@@ -1523,7 +1551,11 @@ template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int6
 
 }  // namespace
 
+#if BASALT_ADA
+bool tma_fits(int, int) { return false; }   // Ada port: no TMA on sm_89
+#else
 bool tma_fits(int n_embd, int ff) { return tma::fits(n_embd, ff); }
+#endif
 
 size_t a4_bytes(int64_t rows, int64_t cols, int experts) {
     return (size_t) ((rows + kTileTokens - 1) / kTileTokens + experts) * (size_t) ((cols + kKTile - 1) / kKTile) * kAStage;
@@ -1643,6 +1675,12 @@ template <bool GATHER, bool SWIGLU> void launch256(const GemmArgs& a, dim3 grid,
 }
 
 void run(const Product& p, void* stream) {
+#if BASALT_ADA
+    // Ada port: sm_89 has no FP4 block-scaled MMA or TMA; qwen4exp routes every prompt chunk's experts through MMQ
+    // (prefill/layout.hpp FP4_MIN_TOKENS), so this is reached only by a model without an Ada route: fail, never trap
+    basalt::log::error("basalt", "prefill fp4: the NVFP4 tensor-core products need sm_120 FP4 tensor cores (this build: sm_89)");
+    std::exit(1);
+#endif
     if (p.base || p.blobs) {   // a layer's experts in one launch
         if (p.n <= 0 || p.blocks <= 0) return;
         if ((p.ids != nullptr) != p.swiglu || !p.blk_off) {
@@ -1741,6 +1779,12 @@ int run_group(const Group& g, int64_t row_cap, void* stream) {
 }
 
 void run_batch(const Batch& b, void* stream) {
+#if BASALT_ADA
+    // Ada port: sm_89 has no FP4 block-scaled MMA or TMA; qwen4exp routes every prompt chunk's experts through MMQ
+    // (prefill/layout.hpp FP4_MIN_TOKENS), so this is reached only by a model without an Ada route: fail, never trap
+    basalt::log::error("basalt", "prefill fp4: the NVFP4 tensor-core products need sm_120 FP4 tensor cores (this build: sm_89)");
+    std::exit(1);
+#endif
     if (b.n <= 0 || b.total_rows <= 0) return;
     if (b.n > kMaxBatch) {
         basalt::log::error("basalt", "prefill fp4: batch of %d experts exceeds %d", b.n, kMaxBatch);
