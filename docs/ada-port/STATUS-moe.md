@@ -51,7 +51,8 @@ registers. Two redesigns of the kernel's tiling did not beat llama.cpp's. The ol
 | no dot (loads, conversion, syncs only) | 105 |
 | no loads, epilogue cut to 2 ops an element | 108-112 |
 
-- The loads and the dot are not overlapped: 105 + 145 ≫ 177 is far from max(105, 145).
+- The loads are only partly hidden: the kernel (177) takes ~30 µs more than its compute alone (145). The 105 µs the
+  loads take by themselves overlap with the dot only as far as one block's eight warps allow.
 - Even the bare MMA + shared-memory skeleton runs at ~44% of the tensor peak.
 
 ### Microbenchmarks
