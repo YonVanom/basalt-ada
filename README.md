@@ -27,7 +27,11 @@ the SSD at the start of each prompt.
 
 ### Speed
 
-Qwen4-35B-A3B (`Qwen4-35B-A3B-NVFP4.basalt`) on one RTX 4090, Intel i7-8700K, 46 GB RAM, `--kv int8`.
+**Test system:** NVIDIA RTX 4090 (24 GB, PCIe 4.0 x16, driver 580.196.07, power limit 500 W) · Intel Core i7-8700K
+(6 cores / 12 threads, AVX2, no AVX-512) · 48 GB DDR4-2667 (3 × 16 GB, so 32 GB dual-channel and 16 GB single-channel) ·
+model files on a Samsung 9100 PRO NVMe SSD · Ubuntu 22.04, kernel 6.8, CUDA 13.3.
+
+Model: Qwen4-35B-A3B (`Qwen4-35B-A3B-NVFP4.basalt`), `--kv int8`.
 
 | Test | Original port | Original port + `--ple-io ram` | Optimized |
 | --- | ---: | ---: | ---: |
