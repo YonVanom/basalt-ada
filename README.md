@@ -1,5 +1,75 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
+## This fork: Basalt on NVIDIA Ada (RTX 4090)
+
+This fork runs Basalt on the NVIDIA RTX 4090 (Ada, sm_89). Upstream Basalt runs only on Blackwell GPUs.
+The port supports one model, **Qwen4-35B-A3B**, on one GPU. All changes are on the branch
+[`ada-sm89`](https://github.com/YonVanom/basalt/tree/ada-sm89). The Blackwell code is not changed: each Ada change is
+behind `BASALT_ADA` (host code) or `BASALT_ADA_DEVICE` (GPU code).
+
+The RTX 4090 does not have thread-block clusters, the Tensor Memory Accelerator (TMA) or block-scaled FP4/FP8 matrix
+instructions. For each of these, the port uses an equivalent method that the 4090 has. Each replacement has a test
+against Basalt's reference implementation. Details: [`docs/ada-port/`](docs/ada-port/).
+
+### Build and run
+
+You need CUDA 13, GCC 13 or newer, CMake 3.24 or newer and Python 3.12 (for the server).
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=qwen4exp -DCMAKE_CUDA_ARCHITECTURES=89
+cmake --build build
+pip install -r requirements.txt
+bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 1048576 --ple-io ram
+```
+
+Use `--ple-io ram`. It keeps the n-gram table (about 11 GB) in RAM. With the default, the engine reads the table from
+the SSD at the start of each prompt.
+
+### Speed
+
+Qwen4-35B-A3B (`Qwen4-35B-A3B-NVFP4.basalt`) on one RTX 4090, Intel i7-8700K, 46 GB RAM, `--kv int8`.
+
+| Test | Original port | Original port + `--ple-io ram` | Optimized |
+| --- | ---: | ---: | ---: |
+| Prompt reading, 26k tokens (tokens/s) | 8,399 | 13,916 | 15,965 |
+| Prompt reading, 16k tokens (tokens/s) | 9,827 | 13,049 | 13,341 |
+| Prompt reading, 32k tokens (tokens/s) | 13,679 | 13,524 | 14,732 |
+| Read a 607k-token prompt and answer (seconds) | 51.2 | 51.9 | 39.0 |
+| Generation, conversation (tokens/s) | 264 | 269 | 334 |
+| Generation, structured output (tokens/s) | 470 | 492 | 758 |
+| Generation, prose (tokens/s) | 208 | 219 | 264 |
+
+"Original port" is the first version that runs on the 4090, with the default n-gram setting. The 26k and 607k tests use
+`--max-context 1048576`. The other rows are `basalt-bench` at `--max-context 262144`. Each value is one run: differences
+of less than approximately 10% are in the range of normal variation.
+
+### Optimizations
+
+Each optimization gives the same output, bit for bit, as the code that it replaces. A test compares the two.
+An environment variable switches each optimization off, for comparison.
+
+1. **Prompt attention.** In prompt reading, each token looks at the earlier tokens (attention). One attention kernel
+   loaded its data at half the possible speed: small variables in its shared memory moved a large buffer off its 128-byte
+   boundary. A new kernel removes these variables and unpacks the 8-bit keys and values in registers.
+   Off: `BASALT_QSA_ADA_ATTN=old`.
+2. **Token selection.** The model looks only at the most important blocks of earlier tokens. The engine gave a score to
+   each block and sorted all scores. Now it also keeps the highest score of each group of blocks. It selects the best
+   groups first, then the best blocks in these groups. The result is the same, with much less work. The gain increases
+   with the context length. Off: `BASALT_QSA_ADA_SEL=old`.
+3. **Expert path in prompt reading.** Each token goes to 8 of 256 experts. The engine converted the input of each token
+   to 8-bit values 8 times, one time for each expert. Now it converts each token one time. The activation (SwiGLU) writes
+   its result directly in the 8-bit format that the next step needs. Off: `BASALT_ADA_MMQ=0`.
+4. **Shorter hyper-connection mix.** The model keeps four parallel copies of its hidden state. Each layer mixes them.
+   During generation, one mix used four short kernels in a sequence, and the delay of each step controlled the time.
+   The mix now uses three kernels. Off: `BASALT_HC_READ=old`.
+5. **One mix for each verify window.** With speculative decoding, the main model checks several drafted tokens together.
+   The engine did the hyper-connection mix one time for each of these tokens. Now it does one mix for all of them.
+   One mix of 8 tokens takes almost the same time as one mix of 1 token. The gain is largest when the drafts are long,
+   for example in structured output. Off: `BASALT_HC_WINDOW=token`.
+
+---
+
+
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**. It runs
 on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the DGX Spark (GB10, Arm64), with what does not fit in VRAM
 (the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs. Website: [basalt.jgulfo.com](https://basalt.jgulfo.com).
