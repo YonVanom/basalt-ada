@@ -49,7 +49,7 @@ of less than approximately 10% are in the range of normal variation.
 
 ### Optimizations
 
-Each optimization gives the same output, bit for bit, as the code that it replaces. A test compares the two.
+Optimizations 1 to 5 give the same output, bit for bit, as the code that they replace. A test compares the two.
 An environment variable switches each optimization off, for comparison.
 
 1. **Prompt attention.** In prompt reading, each token looks at the earlier tokens (attention). One attention kernel
@@ -70,6 +70,13 @@ An environment variable switches each optimization off, for comparison.
    The engine did the hyper-connection mix one time for each of these tokens. Now it does one mix for all of them.
    One mix of 8 tokens takes almost the same time as one mix of 1 token. The gain is largest when the drafts are long,
    for example in structured output. Off: `BASALT_HC_WINDOW=token`.
+6. **Experts on full-rate tensor cores.** A GeForce card runs 16-bit floating-point matrix operations on its tensor
+   cores (the matrix units of the GPU) at half rate. [gpu-unlock](https://github.com/Zagitta/gpu-unlock) is a separate
+   kernel module that removes this limit. Basalt measures the rate at start. At the full rate, the experts of long
+   prompt chunks use a kernel that multiplies the 4-bit weights exactly with 16-bit inputs. Prompts of 32,000 tokens
+   or more are then about 17% faster to read. This optimization does not give the same bits as the code that it
+   replaces: it does not round the inputs to 8 bits. A test on Wikipedia text shows the same output quality.
+   Without gpu-unlock, Basalt does not use this kernel. Off: `BASALT_ADA_FP4A=0`.
 
 ---
 
