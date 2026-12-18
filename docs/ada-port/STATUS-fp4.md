@@ -155,6 +155,32 @@ that nothing calls. `git diff 3a38b22 -- src tests` deletes no line.
   dequantize the activation tile once into shared memory instead of in each of the 4 warps of a row group, and use more
   than 8 warps per SM. I did not attempt it.
 
+## Full-rate tensor cores (gpu-unlock), re-measured 2026-12-18
+
+GeForce Ada cards run f16/bf16/tf32 FP32-accumulate tensor math at half rate. `Zagitta/gpu-unlock` 2.0.0 lifts that
+cap at boot (the stock driver still binds). On this 4090 it doubled the raw rate (f16 170 -> 348 TFLOP/s, bf16 172 ->
+348, tf32 84 -> 174; int8 unchanged at ~696 TOP/s). The FP4 GEMM bodies use f16 MMA on dequantized codes, so they
+benefit; MMQ is int8 and does not. Same bench, same shapes; µs per layer / TFLOP/s, half-rate from the table above:
+
+| Tokens | MMQ in place | FP4 group (half -> full) | FP4 batch (half -> full) |
+| --- | --- | --- | --- |
+| 1024 | 1057 / 48.8 | 1624 / 31.7 -> 1402 / 36.8 | 1295 / 39.8 -> 1075 / 47.9 |
+| 2048 | 1310 / 78.7 | 2332 / 44.2 -> 1976 / 52.2 | 1746 / 59.0 -> 1358 / 75.9 |
+| 4096 | 2192 / 94.0 | 3863 / 53.4 -> 3090 / 66.7 | 2684 / 76.8 -> 2377 / 86.7 |
+| 8192 | 4094 / 100.7 | -> 4960 / 83.1 | -> 3872 / 106.5 |
+| 16384 | 7064 / 116.7 | -> 8188 / 100.7 | -> 7233 / 114.0 |
+
+- Decision unchanged: qwen4exp keeps the MMQ route. The unlock makes the FP4 f16 path 15-30% faster, but MMQ (int8,
+  unaffected) is still faster at every chunk length the resident walk uses, and the resident walk takes the FP4 **group**
+  path, which loses to MMQ in place at every size. The FP4 batch path (streamed walk only, which this machine's
+  fully-resident experts never take) ties or wins only at 8192.
+- The half-rate ~81 TFLOP/s on a 165 peak already said the kernel is bound by the dequant and shared-memory traffic,
+  not the MMA; doubling the MMA rate confirms it, since the path gained far less than 2x. The redesign noted above (one
+  shared-memory dequant per tile, more warps per SM) is now the only route to the full-rate gain and was still not
+  attempted.
+- A whole-engine `basalt-bench` (stock model, int8 KV, 5 reps) moved within run-to-run noise with the unlock on:
+  prompt 16k-128k +0.8 to +2.7%, decode conv +0.8%, struct -0.9%, prose -1.6%.
+
 ## Deviations from the contract
 
 1. The Ada FP4 GEMM is kept as sm_89 bodies of `gemm_kernel` / `batch_gemm_kernel` but not routed for qwen4exp.
