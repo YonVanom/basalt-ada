@@ -181,6 +181,91 @@ benefit; MMQ is int8 and does not. Same bench, same shapes; µs per layer / TFLO
 - A whole-engine `basalt-bench` (stock model, int8 KV, 5 reps) moved within run-to-run noise with the unlock on:
   prompt 16k-128k +0.8 to +2.7%, decode conv +0.8%, struct -0.9%, prose -1.6%.
 
+## W4A16 expert kernels for full-rate tensor cores (`moe_fp4_ada.cu`), 2026-12-19
+
+The redesign noted above is done as a new kernel pair. qwen4exp takes it for the streamed walk's chunks when the f16
+tensor cores run at the full rate. Off: `BASALT_ADA_FP4A=0`. On without the rate test: `BASALT_ADA_FP4A=1`.
+
+**Design**
+
+- The weights stay NVFP4 in place. The kernel multiplies them exactly: an E2M1 code times its UE4M3 scale has at most
+  6 significant bits.
+- The activations are 16-bit rows, not FP4 or q8_1 (W4A16). Gate/up reads the layer's FP16 rows (`mixed_h`) through
+  the routed rows' token table. It writes the SwiGLU as bf16 rows. Down reads these rows and writes FP32 rows to `Dm`.
+  The down product uses bf16 operands because bf16 has the FP32 exponent range.
+- One block is 256 rows of an expert x 128 weight rows, 16 warps (one warp: 64 tokens x 32 weight rows), one block for
+  each SM. A k-tile is 64 values. The activations and the weight bytes arrive by cp.async, two stages.
+- Each thread dequantizes one 16-value sub-block of the weight tile into shared memory, one time for each k-tile. The
+  inner loop is then 6 `ldmatrix` and 16 `mma.sync m16n8k16` for each 16 values.
+- A row's FP32 sum runs over k in a fixed order. It does not depend on the block, the batch or the other rows.
+- `fp4a::usable()` measures the f16 MMA against the int8 MMA one time for each device (about 2 ms). A GeForce card
+  without the unlock gives a ratio near 2 and keeps MMQ.
+- The engine route is `Experts::a16_fused()` (expert_fp4.cpp), a copy of `fp4_fused()`'s walk. It uses MMQ's buffers:
+  the grouping tables in `GU`, the bf16 rows in `H`. No layout changes.
+
+**Why the first Ada FP4 kernels were slow.** A warp runs its instructions in sequence. All 8 warps of a block
+dequantized both operands in registers for each 64-value step, and the tensor cores waited. Measured: 8 warps reach
+338 TFLOP/s on MMAs alone, and the inner step of this kernel (6 `ldmatrix`, 16 MMA) reaches 340 TFLOP/s alone.
+
+**One expert layer** (`fp4_expert_bench`, µs / TFLOP/s, full-rate tensor cores, 128 experts for each launch):
+
+| Tokens | MMQ in place | MMQ gathered | W4A16 |
+| --- | --- | --- | --- |
+| 1024 | 1034 / 49.8 | 1415 / 36.4 | 1110 / 46.4 |
+| 2048 | 1314 / 78.4 | 1824 / 56.5 | 1265 / 81.5 |
+| 4096 | 2175 / 94.8 | 2819 / 73.1 | 1629 / 126.6 |
+| 8192 | 3667 / 112.5 | 4325 / 95.3 | 2714 / 151.9 |
+| 16384 | 6570 / 125.5 | 7269 / 113.4 | 4722 / 174.6 |
+
+- In the kernels at 16,384 tokens: gate/up 198 TFLOP/s, down 165 TFLOP/s. Writing the FP32 `Dm` rows is about 15% of
+  the down kernel.
+- With 16 experts for each launch the layer takes 5654 µs at 16,384 tokens: the grid is then only 2.5 times the SM
+  count. Keep the launches large.
+- Relative RMS error of a layer's output against a double-precision reference (exact weights, FP32 activations):
+  W4A16 1.7e-3 (f16 input) and 2.9e-3 (bf16 input), MMQ 1.2e-2, FP4 batch (W4A4) 1.6e-1.
+
+**Engine** (`basalt-bench`, `--kv int8 --max-context 262144 --ple-io ram`, route off and on in turns, 6 runs each,
+tokens/s, mean ± standard deviation):
+
+| Prompt | Off (MMQ) | On | Change |
+| --- | --- | --- | --- |
+| 16k | 11143 ± 3552 | 11162 ± 3108 | +0.2% |
+| 32k | 14332 ± 456 | 16752 ± 442 | +16.9% |
+| 64k | 14553 ± 169 | 16964 ± 777 | +16.6% |
+| 128k | 15342 ± 174 | 18013 ± 788 | +17.4% |
+
+- The 16k prompt is two chunks of about 8,300 tokens. These are below the streamed walk's size on this machine
+  (9,216 tokens), so they keep MMQ in place. Its large spread comes from the cache slots that the read borrows.
+- The desktop used about 800 MiB of VRAM in these runs, more than in the README's runs. Compare only within the table.
+- Power reaches about 490 W of the 500 W limit with the route on (about 460 W off).
+
+**Numerics.** The route changes the bits of a prompt read: the activations are no longer rounded to q8_1. Check on
+real text: 12,288 wikitext tokens through the prompt path, then 4,383 positions scored through the decode path.
+
+| Pair | KLD mean | Same top-1 | Target log-probability |
+| --- | --- | --- | --- |
+| MMQ, two runs | 0 | 100% | equal bits |
+| W4A16, two runs | 0 | 100% | equal bits |
+| MMQ and W4A16 | 0.0224 | 94.2% | -1.3083 and -1.3104 (difference -0.0021 ± 0.0038) |
+| decode-path prompt and MMQ | 0.0245 | 93.8% | -1.3049 and -1.3083 |
+| decode-path prompt and W4A16 | 0.0240 | 93.9% | -1.3049 and -1.3104 |
+
+The two routes are equally near to the decode path's reading of the same prompt. With the route off, the scores have
+the same bits as before this change.
+
+**Tests.** `fp4a_expert_test` (`fp4_expert_bench --check`): both input types against the double reference, and the
+same bits in batches of 128 and of 16 experts. With it, `ada_e2m1_round_test`, `fp4_route_test`,
+`prefill_mmq_nvfp4_test`, `narrow_bf16_parity`, `moe_fp4_tma_test`, `prefill_fp4_test` and `moe_mmq_ada_test` pass.
+
+**Open**
+
+- Chunks below the streamed walk's size keep MMQ. A flat walk for resident-only layers was tried and gave 0 to 7% on
+  8,300-token chunks. It is not in the code.
+- The dequantization and the loads still stop the tensor cores for part of each k-tile (the kernels are at 47 to 57%
+  of the MMA peak). Producer warps could overlap them with the MMAs.
+- bf16 `Dm` rows could remove most of the down kernel's write time. The combine must then read bf16.
+- Not measured: half-rate cards with `BASALT_ADA_FP4A=1`, and a 600 W power limit.
+
 ## Deviations from the contract
 
 1. The Ada FP4 GEMM is kept as sm_89 bodies of `gemm_kernel` / `batch_gemm_kernel` but not routed for qwen4exp.

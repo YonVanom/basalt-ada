@@ -13,6 +13,8 @@
 #include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
+#include "basalt/prefill/moe_fp4_ada.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include <vector>
 #include <string>
@@ -27,6 +29,7 @@ struct Prefill::Run::Chunk::Experts {
     bool execute();
     bool fused();
     bool fp4_fused();
+    bool a16_fused();
     bool finish();
     void wait_issued(size_t k) { chunk.wait_issued(k); }
     void give_back(size_t upto) { chunk.give_back(upto); }
@@ -105,6 +108,16 @@ struct Prefill::Run::Chunk::Experts {
     // GPU-grouped host-sync-free flat NVFP4 path: eliminates per-layer cudaStreamSynchronize and CPU scatter.
     const bool fp4_fused_l = fp4_l && stream_all && !fused_l && !ppc &&
                              fp4_fused_layout((size_t) m.T, m.src != nullptr);
+#if BASALT_ADA
+    // Ada port, full-rate f16 / bf16 tensor cores (fp4a::usable()): a streamed chunk's NVFP4 experts on the W4A16
+    // kernels of moe_fp4_ada.cu, GPU-grouped as the flat FP4 path, in MMQ's buffers (GU holds the grouping tables, H
+    // the bf16 rows).  BASALT_ADA_FP4A=0 keeps MMQ.
+    const bool a16_l = use_mmq && lay.native && mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 &&
+                       mmq_ut == GGML_TYPE_NVFP4 && lay.fmt[(size_t) l].tail != 0 && stream_all && !fused_l &&
+                       !fp4_fused_l && !ppc && fused::built() && N % 128 == 0 && FF % 128 == 0 && fp4a::usable();
+#else
+    const bool a16_l = false;
+#endif
     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
     // CPU share: this layer's CPU experts (rows [T * K - rows_cpu, T * K) of Dm) run on a thread that
     // reads on_cpu, so the future (which waits for the thread) is declared after it

@@ -85,6 +85,77 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
     return true;
 }
 
+// Ada port: fp4_fused()'s walk (every expert of the layer in id order, resident or through the ring) on the W4A16
+// kernels.  The gate/up product reads the layer's FP16 rows (mixed_h) through the routed rows' token table; H is bf16
+// rows in m.H; the down product leaves FP32 rows in Dm, which the combine reads as it reads MMQ's.
+bool Prefill::Run::Chunk::Experts::a16_fused() {
+#if BASALT_ADA
+    if (static bool said = false; !said) {
+        said = true;
+        basalt::log::info("basalt", "prompt experts on the Ada W4A16 tensor-core kernels (GPU-grouped)");
+    }
+    const int E = (int) m.g->n_expert;
+    void* grp = m.GU;
+    int32_t* blk_off = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(m.GU) + al256(fused::group_bytes(T * K, E)));
+    fused::group(m.ids, T * K, (int) K, E, grp, m.slot_dev, m.src_dev, m.cs);
+    const int32_t* off_dev = reinterpret_cast<const int32_t*>(grp) + E;   // moe_fused.cu: cnt[E], then off[E + 1]
+    fp4a::plan_blocks(off_dev, E, blk_off, m.cs);
+    const auto& f = lay.fmt[(size_t) l];
+    const size_t per = (size_t) std::min<int>(fp4a::kMaxBatch, std::max(1, m.ring / 3));
+    size_t k = seq_start[(size_t) l];
+    const size_t kend = seq_start[(size_t) l + 1];
+    for (int32_t e = 0; e < E;) {
+        fp4a::Batch b;
+        const int32_t e0 = e;
+        const size_t k0 = k;
+        for (; e < E && e - e0 < fp4a::kMaxBatch; ++e) {
+            if (k < kend && seq[k].e == e) {
+                if (k - k0 == per) break;
+                b.blob[e - e0] = m.stage_dev[k % (size_t) m.ring];
+                ++k;
+            } else {
+                const int32_t rs = m.host_res && m.cache ? m.host_res[(size_t) l * (size_t) E + (size_t) e] : -1;
+                if (rs < 0) {
+                    err = "prefill: an expert is neither resident nor streamed";
+                    return false;
+                }
+                b.blob[e - e0] = m.cache->device_slot(rs);
+                ++owner.stats_.experts_resident;
+            }
+        }
+        b.n = e - e0;
+        b.bounds = off_dev + e0;
+        b.blk_off = blk_off + e0;
+        b.ids = m.src_dev;
+        b.x = m.mixed_h;
+        b.x_bf16 = false;
+        b.total_rows = T * K;
+        b.down_off = f.down_off;
+        b.tail_off = f.bytes - f.tail;
+        b.h = reinterpret_cast<uint16_t*>(m.H);
+        b.dm = m.Dm;
+        b.n_embd = (int) N; b.ff = (int) FF;
+        if (k > k0) {
+            wait_issued(k - 1);
+            cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
+        }
+        core::progress_beat();
+        fp4a::run_batch(b, m.cs);
+        if (k > k0) {
+            const int rel = (int) ((k - 1) % (size_t) m.ring);
+            cudaEventRecord(m.used[rel], m.cs);
+            for (size_t kk = k0; kk < k; ++kk) m.used_of[kk % (size_t) m.ring] = rel;
+            consumed = k;
+            give_back(consumed);
+        }
+    }
+    return true;
+#else
+    err = "prefill: the Ada expert kernels are not in this build";
+    return false;
+#endif
+}
+
 void Prefill::Run::Chunk::Experts::Group::fp4_flush() {
     if (fp4_n == 0) return;
     if (gg_nslots > 0) cudaStreamWaitEvent(m.cs, m.copied[gg_slots[gg_nslots - 1]], 0);

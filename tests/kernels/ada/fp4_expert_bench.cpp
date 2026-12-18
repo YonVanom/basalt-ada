@@ -11,6 +11,7 @@
 // Usage: fp4_expert_bench [tokens...]. A benchmark, not a test: correctness is moe_fp4_tma_test's and prefill_fp4_test's.
 #include "basalt/ggml/ggml.h"
 #include "basalt/prefill/moe_fp4.hpp"
+#include "basalt/prefill/moe_fp4_ada.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
 #include <cuda_runtime.h>
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <functional>
 #include <numeric>
@@ -27,6 +29,7 @@
 
 namespace fp4 = basalt::prefill::fp4;
 namespace mmq = basalt::prefill::mmq;
+namespace fp4a = basalt::prefill::fp4a;
 
 namespace {
 
@@ -103,13 +106,56 @@ float time_us(cudaStream_t s, const std::function<void()>& f, int reps) {
     return 1e3f * ms / (float) reps;
 }
 
+// ---- a double reference of sampled rows: exact NVFP4 weights, FP32 activations
+double e2m1(unsigned c) {
+    static const double m[8] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
+    return (c & 8u) ? -m[c & 7u] : m[c & 7u];
+}
+double ue4m3(unsigned b) {
+    b &= 0x7fu;
+    if (b == 0x7fu) return 0.0;
+    const unsigned e = b >> 3, mm = b & 7u;
+    return e == 0 ? mm / 8.0 * std::ldexp(1.0, -6) : (1.0 + mm / 8.0) * std::ldexp(1.0, (int) e - 7);
+}
+// value k of an NVFP4 row
+double wval(const uint8_t* row, int k) {
+    const uint8_t* blk = row + (size_t) (k / 64) * 36;
+    const int kk = k % 64, sb = kk / 16, v = kk % 16;
+    const unsigned byte = blk[4 + 8 * sb + v % 8];
+    return e2m1((byte >> (4 * (v / 8))) & 0xFu) * ue4m3(blk[sb]);
+}
+// dm row of token x (N floats) through expert blob b
+void ref_row(const uint8_t* b, const float* x, std::vector<double>& out) {
+    std::vector<double> h(FF);
+    const float* tail = (const float*) (b + TAIL_OFF);
+    for (int f = 0; f < FF; ++f) {
+        double g = 0, u = 0;
+        const uint8_t* gr = b + (size_t) f * GU_ROW;
+        const uint8_t* ur = b + (size_t) (FF + f) * GU_ROW;
+        for (int k = 0; k < N; ++k) { g += wval(gr, k) * x[k]; u += wval(ur, k) * x[k]; }
+        g *= tail[0]; u *= tail[1];
+        h[(size_t) f] = g / (1.0 + std::exp(-g)) * u * tail[2];
+    }
+    out.assign(N, 0.0);
+    for (int n = 0; n < N; ++n) {
+        const uint8_t* dr = b + DOWN_OFF + (size_t) n * D_ROW;
+        double s = 0;
+        for (int f = 0; f < FF; ++f) s += wval(dr, f) * h[(size_t) f];
+        out[(size_t) n] = s;
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     std::vector<int> lens;
-    for (int i = 1; i < argc; ++i) lens.push_back(std::atoi(argv[i]));
+    // --check: the W4A16 kernels against the double reference and against themselves in batches of 16 (a ctest)
+    const bool check = argc > 1 && std::strcmp(argv[1], "--check") == 0;
+    int bad = 0;
+    for (int i = check ? 2 : 1; i < argc; ++i) lens.push_back(std::atoi(argv[i]));
+    if (check && lens.empty()) lens = {1536, 300};
     if (lens.empty()) lens = {1024, 2048, 4096};
     std::mt19937 rng(1234);
     // synthetic experts: every code, scales 2^-4..2^2 (UE4M3 0x20..0x48), tails 0.01
@@ -140,6 +186,7 @@ int main(int argc, char** argv) {
     std::printf("qwen4exp kA3b experts (hidden %d, ff %d, %d experts, top %d), uniform random routing\n", N, FF, E, K);
     std::printf("%7s %14s %14s %14s %14s   (us a layer / TFLOP/s)\n", "tokens", "mmq in place", "mmq gathered", "fp4 group",
                 "fp4 batch");
+    std::printf("   then the Ada W4A16 kernels (x f16 / x bf16), and each route's relative RMS error against a double reference\n");
     for (const int T : lens) {
         const Route R = route(T, rng);
         const int64_t rows = (int64_t) T * K;
@@ -226,18 +273,83 @@ int main(int argc, char** argv) {
                 fp4::run_batch(b, s);
             }
         };
+        Dev x16((size_t) T * N * 2);
+        bool per16 = false;
+        auto run_a16 = [&](bool bf) {
+            fp4a::rows_to_16(xd.as<float>(), T, N, N, x16.as<uint16_t>(), bf, s);
+            fp4a::plan_blocks(ball.as<int32_t>(), E, blk_off.as<int32_t>(), s);
+            const int PER = per16 ? 16 : fp4a::kMaxBatch;
+            for (int e0 = 0; e0 < E; e0 += PER) {
+                fp4a::Batch b;
+                b.n = std::min(PER, E - e0);
+                for (int i = 0; i < b.n; ++i) b.blob[i] = blob[(size_t) (e0 + i)];
+                b.bounds = ball.as<int32_t>() + e0; b.blk_off = blk_off.as<int32_t>() + e0;
+                b.ids = srcd.as<int32_t>(); b.x = x16.as<uint16_t>(); b.x_bf16 = bf; b.total_rows = rows;
+                b.down_off = DOWN_OFF; b.tail_off = TAIL_OFF; b.h = h16.as<uint16_t>(); b.dm = dm.as<float>();
+                b.n_embd = N; b.ff = FF;
+                fp4a::run_batch(b, s);
+            }
+        };
+        // accuracy: 24 sampled rows against the double reference
+        std::vector<int64_t> samp;
+        for (int i = 0; i < 24; ++i) samp.push_back((int64_t) (rng() % (uint64_t) rows));
+        std::vector<std::vector<double>> refs(samp.size());
+        std::vector<int> row_e((size_t) rows);
+        for (int e = 0; e < E; ++e) for (int32_t r = R.off[(size_t) e]; r < R.off[(size_t) e + 1]; ++r) row_e[(size_t) r] = e;
+        for (size_t i = 0; i < samp.size(); ++i)
+            ref_row(host.data() + (size_t) row_e[(size_t) samp[i]] * STRIDE, x.data() + (size_t) R.src[(size_t) samp[i]] * N, refs[i]);
+        auto err = [&](const std::function<void()>& f) {
+            ck(cudaMemsetAsync(dm.p, 0, (size_t) rows * N * 4, s), "clear");
+            f();
+            ck(cudaStreamSynchronize(s), "run");
+            double num = 0, den = 0;
+            std::vector<float> got(N);
+            for (size_t i = 0; i < samp.size(); ++i) {
+                ck(cudaMemcpy(got.data(), dm.as<float>() + samp[i] * N, N * 4, cudaMemcpyDeviceToHost), "read");
+                for (int n2 = 0; n2 < N; ++n2) {
+                    const double d = got[(size_t) n2] - refs[i][(size_t) n2];
+                    num += d * d; den += refs[i][(size_t) n2] * refs[i][(size_t) n2];
+                }
+            }
+            return std::sqrt(num / den);
+        };
+        if (check) {
+            // every row of the layer, the two activation types, 128 experts a launch and 16: the same bits
+            std::vector<float> ref_dm((size_t) rows * N), got_dm((size_t) rows * N);
+            for (const bool bf : {false, true}) {
+                per16 = false;
+                const double e = err([&] { run_a16(bf); });
+                ck(cudaMemcpy(ref_dm.data(), dm.p, ref_dm.size() * 4, cudaMemcpyDeviceToHost), "read");
+                per16 = true;
+                (void) err([&] { run_a16(bf); });
+                ck(cudaMemcpy(got_dm.data(), dm.p, got_dm.size() * 4, cudaMemcpyDeviceToHost), "read");
+                const bool same = std::memcmp(ref_dm.data(), got_dm.data(), ref_dm.size() * 4) == 0;
+                const double tol = bf ? 6e-3 : 4e-3;
+                const bool ok = e < tol && same;
+                std::printf("%6d tokens, x %s: relative RMS error %.2e (limit %.0e), batches of 16 %s  %s\n", T,
+                            bf ? "bf16" : "f16", e, tol, same ? "bit-equal" : "DIFFER", ok ? "ok" : "FAIL");
+                bad += !ok;
+            }
+            continue;
+        }
+        const double e_ip = err([&] { run_mmq(true); }), e_fb = err(run_batch);
+        const double e_f = err([&] { run_a16(false); }), e_b = err([&] { run_a16(true); });
         const int reps = 10;
         const double flop = 2.0 * (double) rows * (2.0 * FF * N + (double) N * FF);
         const float t_ip = time_us(s, [&] { run_mmq(true); }, reps);
         const float t_ga = time_us(s, [&] { run_mmq(false); }, reps);
         const float t_fg = time_us(s, run_group, reps);
         const float t_fb = time_us(s, run_batch, reps);
+        const float t_af = time_us(s, [&] { run_a16(false); }, reps);
+        const float t_ab = time_us(s, [&] { run_a16(true); }, reps);
         ck(cudaStreamSynchronize(s), "bench");
         auto cell = [&](float us) { std::printf(" %7.0f / %4.1f", us, flop / us * 1e-6); };
         std::printf("%7d", T);
         cell(t_ip); cell(t_ga); cell(t_fg); cell(t_fb);
-        std::printf("\n");
+        std::printf("\n        w4a16:");
+        cell(t_af); cell(t_ab);
+        std::printf("   rel RMS err: mmq %.2e  fp4 batch %.2e  a16 f16 %.2e  a16 bf16 %.2e\n", e_ip, e_fb, e_f, e_b);
     }
     cudaStreamDestroy(s);
-    return 0;
+    return bad ? 1 : 0;
 }
